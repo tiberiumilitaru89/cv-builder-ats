@@ -332,26 +332,19 @@ exports.stripeWebhook = onRequest(async (req, res) => {
                         ? Number(directDoc.data()?.exportCredits)
                         : Math.max(0, Math.floor(Number(directDoc.data()?.exportCredits || 0)));
                     targets.push({ ref: directRef, currentCredits: existingCredits });
-                } else if (evaluation.customerEmail) {
-                    const snap = await transaction.get(usersRef.where('email', '==', evaluation.customerEmail));
-                    snap.forEach((doc) => {
-                        const existingCredits = Number.isInteger(doc.data()?.exportCredits)
-                            ? Number(doc.data()?.exportCredits)
-                            : Math.max(0, Math.floor(Number(doc.data()?.exportCredits || 0)));
-                        targets.push({ ref: doc.ref, currentCredits: existingCredits });
-                    });
                 }
+                // SEC-004: Nu se mai face fallback pe email — client_reference_id e obligatoriu
 
                 for (const target of targets) {
                     /** @type {Record<string, unknown>} */
                     const userUpdate = {
-                        stripeCustomerId: evaluation.stripeCustomerId,
                         proActivatedAt: FieldValue.serverTimestamp()
                     };
                     if (evaluation.customerEmail) {
                         userUpdate.email = evaluation.customerEmail;
                     }
                     if (isSubscription) {
+                        userUpdate.stripeCustomerId = evaluation.stripeCustomerId;
                         userUpdate.isPro = true;
                         userUpdate.status = 'active';
                         userUpdate.subscriptionId = evaluation.subscriptionId;
@@ -483,7 +476,7 @@ exports.stripeWebhook = onRequest(async (req, res) => {
 // ════════════════════════════════════════════════════════════════
 // 2. GENERARE PDF ULTRA-SECURIZATĂ (Puppeteer Chromium Hardening)
 // ════════════════════════════════════════════════════════════════
-exports.generatePDF = functions.runWith({ memory: '2GB', timeoutSeconds: 60 }).https.onRequest((req, res) => {
+exports.generatePDF = functions.runWith({ memory: '2GB', timeoutSeconds: 60, maxInstances: 5 }).https.onRequest((req, res) => {
     const correlationId = getCorrelationId(req, 'pdf');
     if (typeof res.setHeader === 'function') {
         res.setHeader('Cache-Control', 'private, no-store, max-age=0');
