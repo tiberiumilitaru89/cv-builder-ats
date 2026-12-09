@@ -461,14 +461,12 @@ function evaluateStripeCheckoutSession(sessionObj, config = {}) {
         ? (Number.isInteger(config.subscriptionMinCents) ? Number(config.subscriptionMinCents) : 500)
         : (Number.isInteger(config.onetimeMinCents) ? Number(config.onetimeMinCents) : 300);
 
-    // Check amount_subtotal (pre-coupon listed catalog price) if amount_total isn't discounted via legitimate promo,
-    // while still requiring amount_total > 0 so $0 bypasses fail closed unless 100% coupon explicitly verified.
+    // SEC-004: the amount actually charged (amount_total) must reach the minimum; amount_subtotal is
+    // ignored so promotion codes / coupons can no longer pass a discounted session as full price.
+    // Exact price/amount verification against the server-side binding happens in verifyCheckoutAgainstBinding().
     const amountTotal = Number(sessionObj.amount_total);
-    const amountSubtotal = sessionObj.amount_subtotal !== undefined && sessionObj.amount_subtotal !== null
-        ? Number(sessionObj.amount_subtotal)
-        : amountTotal;
-    if (!Number.isFinite(amountTotal) || amountTotal <= 0 || !Number.isFinite(amountSubtotal) || amountSubtotal < minCents) {
-        return { ok: false, reason: `amount_below_minimum:${amountTotal}/${amountSubtotal}<${minCents}` };
+    if (!Number.isInteger(amountTotal) || amountTotal <= 0 || amountTotal < minCents) {
+        return { ok: false, reason: `amount_below_minimum:${amountTotal}<${minCents}` };
     }
 
     const firebaseUid = typeof sessionObj.client_reference_id === 'string' && sessionObj.client_reference_id.trim()
@@ -496,6 +494,90 @@ function evaluateStripeCheckoutSession(sessionObj, config = {}) {
     };
 }
 
+const STRIPE_PRICE_ID_REGEX = /^price_[A-Za-z0-9]{6,64}$/;
+
+/**
+ * SEC-004: Loads the Stripe catalog (allowed price IDs + exact amounts) from configuration. Fail-closed:
+ * throws when any value is missing or malformed, so no checkout can be created or fulfilled without it.
+ * Env names: STRIPE_PRICE_ID_MONTHLY, STRIPE_PRICE_AMOUNT_MONTHLY_CENTS, STRIPE_PRICE_ID_ONETIME,
+ * STRIPE_PRICE_AMOUNT_ONETIME_CENTS, STRIPE_CURRENCY (default "eur").
+ * @param {Record<string, string | undefined>} env
+ * @returns {{ currency: string, plans: Record<'monthly' | 'onetime', { priceId: string, amount: number, mode: 'subscription' | 'payment' }> }}
+ */
+function getStripeCatalog(env) {
+    const read = (name) => (typeof env[name] === 'string' ? String(env[name]).trim() : '');
+    const currency = (read('STRIPE_CURRENCY') || 'eur').toLowerCase();
+    if (!/^[a-z]{3}$/.test(currency)) throw new Error('STRIPE_CURRENCY invalid');
+    /** @param {string} idName @param {string} amountName @param {'subscription' | 'payment'} mode */
+    const plan = (idName, amountName, mode) => {
+        const priceId = read(idName);
+        const amount = Number(read(amountName));
+        if (!STRIPE_PRICE_ID_REGEX.test(priceId)) throw new Error(`${idName} missing or invalid`);
+        if (!Number.isInteger(amount) || amount <= 0) throw new Error(`${amountName} missing or invalid`);
+        return { priceId, amount, mode };
+    };
+    return {
+        currency,
+        plans: {
+            monthly: plan('STRIPE_PRICE_ID_MONTHLY', 'STRIPE_PRICE_AMOUNT_MONTHLY_CENTS', 'subscription'),
+            onetime: plan('STRIPE_PRICE_ID_ONETIME', 'STRIPE_PRICE_AMOUNT_ONETIME_CENTS', 'payment')
+        }
+    };
+}
+
+/**
+ * SEC-004: Verifies a paid Checkout Session against the server-side binding written at session creation
+ * (checkout_sessions/{sessionId}) and the configured catalog. Metadata is never trusted.
+ * @param {any} session Stripe Checkout Session from the verified webhook event
+ * @param {any[]} lineItems result of stripe.checkout.sessions.listLineItems(session.id).data
+ * @param {any} binding Firestore checkout_sessions doc data (or null)
+ * @param {ReturnType<typeof getStripeCatalog>} catalog
+ * @returns {{ ok: true, plan: 'monthly' | 'onetime', isSubscription: boolean, uid: string } | { ok: false, reason: string }}
+ */
+function verifyCheckoutAgainstBinding(session, lineItems, binding, catalog) {
+    if (!session || typeof session !== 'object') return { ok: false, reason: 'missing_session' };
+    if (!binding || typeof binding !== 'object') return { ok: false, reason: 'unbound_session' };
+    if (binding.status === 'fulfilled') return { ok: false, reason: 'already_fulfilled' };
+    const uid = typeof binding.uid === 'string' ? binding.uid : '';
+    if (!uid || session.client_reference_id !== uid) return { ok: false, reason: 'uid_mismatch' };
+    const planKey = binding.plan === 'monthly' || binding.plan === 'onetime' ? binding.plan : null;
+    if (!planKey) return { ok: false, reason: 'unknown_plan' };
+    const plan = catalog && catalog.plans ? catalog.plans[planKey] : null;
+    if (!plan) return { ok: false, reason: 'catalog_missing' };
+    if (binding.priceId !== plan.priceId) return { ok: false, reason: 'binding_price_mismatch' };
+    if (session.mode !== plan.mode) return { ok: false, reason: 'mode_mismatch' };
+    if (session.payment_status !== 'paid') return { ok: false, reason: 'unpaid' };
+    const currency = typeof session.currency === 'string' ? session.currency.toLowerCase() : '';
+    if (currency !== catalog.currency) return { ok: false, reason: 'currency_mismatch' };
+    if (session.amount_total !== plan.amount) return { ok: false, reason: 'amount_mismatch' };
+    if (!Array.isArray(lineItems) || lineItems.length !== 1) return { ok: false, reason: 'line_items_count' };
+    const item = lineItems[0] || {};
+    const priceId = item.price && typeof item.price === 'object' ? item.price.id : item.price;
+    if (priceId !== plan.priceId) return { ok: false, reason: 'price_not_allowed' };
+    if (item.quantity !== 1) return { ok: false, reason: 'quantity_mismatch' };
+    if (item.amount_total !== undefined && item.amount_total !== plan.amount) return { ok: false, reason: 'line_amount_mismatch' };
+    const isSubscription = plan.mode === 'subscription';
+    if (isSubscription) {
+        if (typeof session.subscription !== 'string' || !session.subscription.startsWith('sub_')) return { ok: false, reason: 'missing_subscription' };
+        if (typeof session.customer !== 'string' || !session.customer.startsWith('cus_')) return { ok: false, reason: 'missing_customer' };
+    }
+    return { ok: true, plan: planKey, isSubscription, uid };
+}
+
+/**
+ * Extracts the subscription id from an invoice across Stripe API versions
+ * (legacy `invoice.subscription` and 2025+ `invoice.parent.subscription_details.subscription`).
+ * @param {any} invoice
+ * @returns {string | null}
+ */
+function extractInvoiceSubscriptionId(invoice) {
+    if (!invoice || typeof invoice !== 'object') return null;
+    const pick = (v) => (typeof v === 'string' && v.startsWith('sub_') ? v : (v && typeof v === 'object' && typeof v.id === 'string' && v.id.startsWith('sub_') ? v.id : null));
+    return pick(invoice.subscription) ||
+        pick(invoice.parent && invoice.parent.subscription_details ? invoice.parent.subscription_details.subscription : null) ||
+        null;
+}
+
 /**
  * SEC-001: App Check enforcement toggle. Default ON; only an explicit APP_CHECK_ENFORCE=false disables it,
  * and when unset it is OFF only inside the local Functions emulator.
@@ -507,6 +589,20 @@ function isAppCheckEnforced(env) {
     if (raw === 'false' || raw === '0' || raw === 'off') return false;
     if (raw === 'true' || raw === '1' || raw === 'on') return true;
     return env.FUNCTIONS_EMULATOR !== 'true';
+}
+
+/**
+ * Resolves the public base URL used for Stripe success/cancel redirects. Must be an allow-listed https origin.
+ * @param {Record<string, string | undefined>} env
+ * @returns {string}
+ */
+function resolveAppBaseUrl(env) {
+    const raw = (typeof env.APP_BASE_URL === 'string' ? env.APP_BASE_URL.trim() : '') || 'https://cvsmartats.web.app';
+    const candidate = raw.replace(/\/+$/, '');
+    if (!candidate.startsWith('https://') || !ALLOWED_ORIGINS.has(candidate)) {
+        throw new Error('APP_BASE_URL must be an allow-listed https origin');
+    }
+    return candidate;
 }
 
 /**
@@ -553,6 +649,10 @@ module.exports = {
     validateAndSanitizeCvData,
     maskIdentifier,
     evaluateStripeCheckoutSession,
+    getStripeCatalog,
+    verifyCheckoutAgainstBinding,
+    extractInvoiceSubscriptionId,
     isAppCheckEnforced,
+    resolveAppBaseUrl,
     handleHealthz
 };

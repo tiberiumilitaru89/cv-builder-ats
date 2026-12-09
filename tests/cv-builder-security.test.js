@@ -62,7 +62,9 @@ test('3. [CVB-SEC-003] Absenta activarii directe isPro = true la ?session_id= in
 test('4. [CVB-SEC-002 & ETAPA 3.2] Prezenta customer.subscription.deleted, CREDIT_REFUND_RENDER_ERROR si RFC 7807 in functions/', () => {
     const fnCode = fs.readFileSync(path.join(ROOT_DIR, 'functions', 'index.js'), 'utf8') +
         '\n' +
-        fs.readFileSync(path.join(ROOT_DIR, 'functions', 'security-core.js'), 'utf8');
+        fs.readFileSync(path.join(ROOT_DIR, 'functions', 'security-core.js'), 'utf8') +
+        '\n' +
+        fs.readFileSync(path.join(ROOT_DIR, 'functions', 'stripe-billing.js'), 'utf8');
     assert.ok(fnCode.includes('customer.subscription.deleted'), 'Trebuie sa trateze customer.subscription.deleted');
     assert.ok(fnCode.includes('invoice.payment_failed'), 'Trebuie sa trateze invoice.payment_failed');
     assert.ok(fnCode.includes("sessionObj.payment_status !== 'paid'"), 'Trebuie sa verifice payment_status === paid');

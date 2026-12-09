@@ -24,10 +24,13 @@ const {
     validateAndSanitizeCvData,
     maskIdentifier,
     evaluateStripeCheckoutSession,
+    getStripeCatalog,
     isAppCheckEnforced,
+    resolveAppBaseUrl,
     handleHealthz
 } = require('./security-core');
 const { createRateLimiter, authorizePdfRequest } = require('./guards');
+const { createStripeWebhookProcessor, createStripeWebhookHandler, createCheckoutSessionHandler } = require('./stripe-billing');
 
 if (!getApps().length) {
     initializeApp();
@@ -179,6 +182,9 @@ const sharedDeps = {
     appCheckEnforced,
     rateLimiter,
     getStripeClient,
+    getCatalog: () => getStripeCatalog(process.env),
+    getBaseUrl: () => resolveAppBaseUrl(process.env),
+    FieldValue,
     log: logStructured
 };
 
@@ -189,244 +195,20 @@ const PDF_RUNTIME_OPTIONS = {
 };
 
 // ════════════════════════════════════════════════════════════════
-// 1. STRIPE WEBHOOK (Activare cont PRO, Revocare & Credite cu Ledger)
+// 1. STRIPE WEBHOOK (SEC-003/004/007: binding + allowlist + idempotent lifecycle)
 // ════════════════════════════════════════════════════════════════
-exports.stripeWebhook = functions.runWith({ maxInstances: 10 }).https.onRequest(async (req, res) => {
-    const correlationId = getCorrelationId(req, 'strp');
-    if (typeof res.setHeader === 'function') {
-        res.setHeader('Cache-Control', 'private, no-store, max-age=0');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('X-Correlation-ID', correlationId);
-    }
+exports.stripeWebhook = functions.runWith({ maxInstances: 10 }).https.onRequest(createStripeWebhookHandler({
+    processor: createStripeWebhookProcessor({ db, FieldValue }),
+    getStripeClient,
+    getWebhookSecret: () => process.env.STRIPE_WEBHOOK_SECRET || '',
+    getCatalog: () => getStripeCatalog(process.env),
+    log: logStructured
+}));
 
-    if (req.method !== 'POST') {
-        return sendProblem(res, 405, 'Method Not Allowed', 'Only POST requests are accepted on Stripe webhook.', '/stripeWebhook', correlationId);
-    }
-
-    const sig = req.headers['stripe-signature'];
-    const endpointSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
-
-    if (!endpointSecret || endpointSecret.includes('REPLACE_ME')) {
-        logStructured('error', 'Missing STRIPE_WEBHOOK_SECRET in runtime environment', correlationId);
-        return sendProblem(res, 500, 'Webhook Configuration Error', 'Webhook secret neconfigurat.', '/stripeWebhook', correlationId);
-    }
-
-    let stripeClient;
-    try {
-        stripeClient = getStripeClient();
-    } catch (_) {
-        logStructured('error', 'Missing STRIPE_SECRET_KEY in runtime environment', correlationId);
-        return sendProblem(res, 500, 'Webhook Configuration Error', 'Stripe API key neconfigurată.', '/stripeWebhook', correlationId);
-    }
-
-    let event;
-    try {
-        event = stripeClient.webhooks.constructEvent(req.rawBody, sig, endpointSecret);
-    } catch (err) {
-        const errMsg = err instanceof Error ? err.message : 'Invalid signature';
-        logStructured('error', 'Webhook signature verification failed', correlationId, { errorName: 'SignatureVerificationError' });
-        return sendProblem(res, 400, 'Webhook Signature Error', `Webhook Error: ${errMsg}`, '/stripeWebhook', correlationId);
-    }
-
-    const eventId = event.id;
-    const supportedEvents = new Set([
-        'checkout.session.completed',
-        'customer.subscription.deleted',
-        'invoice.payment_failed'
-    ]);
-
-    if (!supportedEvents.has(event.type)) {
-        return res.json({ received: true });
-    }
-
-    const usersRef = db.collection('users');
-    const processedEventRef = db.collection('processed_stripe_events').doc(eventId);
-
-    if (event.type === 'checkout.session.completed') {
-        const expectedCurrency = (process.env.STRIPE_CURRENCY || 'eur').trim().toLowerCase();
-        const subscriptionMinCents = Number(process.env.STRIPE_SUBSCRIPTION_MIN_CENTS || 500);
-        const onetimeMinCents = Number(process.env.STRIPE_ONETIME_MIN_CENTS || 300);
-
-        const evaluation = evaluateStripeCheckoutSession(event.data.object, {
-            expectedCurrency,
-            subscriptionMinCents,
-            onetimeMinCents
-        });
-
-        if (!evaluation.ok) {
-            if (String(evaluation.reason).startsWith('unpaid_status:')) {
-                logStructured('warn', 'Stripe checkout session not paid yet, skipping activation', correlationId, {
-                    eventId,
-                    reason: evaluation.reason
-                });
-                return res.json({ received: true, skipped_unpaid: true });
-            }
-            logStructured('error', 'Stripe checkout session failed integrity check', correlationId, {
-                eventId,
-                reason: evaluation.reason
-            });
-            return res.json({ received: true, rejected_integrity: true });
-        }
-
-        const isSubscription = Boolean(evaluation.isSubscription);
-
-        try {
-            const outcome = await db.runTransaction(async (transaction) => {
-                const eventDoc = await transaction.get(processedEventRef);
-                if (eventDoc.exists) {
-                    return { alreadyProcessed: true };
-                }
-
-                /** @type {Array<{ ref: FirebaseFirestore.DocumentReference, currentCredits: number }>} */
-                const targets = [];
-
-                if (evaluation.firebaseUid) {
-                    const directRef = usersRef.doc(evaluation.firebaseUid);
-                    const directDoc = await transaction.get(directRef);
-                    const existingCredits = directDoc.exists && Number.isInteger(directDoc.data()?.exportCredits)
-                        ? Number(directDoc.data()?.exportCredits)
-                        : Math.max(0, Math.floor(Number(directDoc.data()?.exportCredits || 0)));
-                    targets.push({ ref: directRef, currentCredits: existingCredits });
-                }
-                // SEC-004: Nu se mai face fallback pe email — client_reference_id e obligatoriu
-
-                for (const target of targets) {
-                    /** @type {Record<string, unknown>} */
-                    const userUpdate = {
-                        proActivatedAt: FieldValue.serverTimestamp()
-                    };
-                    if (evaluation.customerEmail) {
-                        userUpdate.email = evaluation.customerEmail;
-                    }
-                    if (isSubscription) {
-                        userUpdate.stripeCustomerId = evaluation.stripeCustomerId;
-                        userUpdate.isPro = true;
-                        userUpdate.status = 'active';
-                        userUpdate.subscriptionId = evaluation.subscriptionId;
-                    } else {
-                        const nextCredits = target.currentCredits + 1;
-                        userUpdate.exportCredits = nextCredits;
-
-                        const ledgerRef = db.collection('credit_ledger').doc();
-                        transaction.set(ledgerRef, {
-                            userId: target.ref.id,
-                            uid: target.ref.id,
-                            delta: +1,
-                            balanceAfter: nextCredits,
-                            reason: 'CREDIT_PURCHASE',
-                            stripeEventId: eventId,
-                            timestamp: FieldValue.serverTimestamp()
-                        });
-                    }
-
-                    transaction.set(target.ref, userUpdate, { merge: true });
-
-                    const auditRef = db.collection('audit_logs').doc();
-                    transaction.set(auditRef, {
-                        action: isSubscription ? 'SUBSCRIPTION_ACTIVATED' : 'CREDIT_PURCHASE',
-                        userId: target.ref.id,
-                        stripeCustomerMasked: maskIdentifier(evaluation.stripeCustomerId),
-                        amountTotal: evaluation.amountTotal,
-                        currency: evaluation.currency,
-                        stripeEventId: eventId,
-                        correlationId,
-                        timestamp: FieldValue.serverTimestamp()
-                    });
-                }
-
-                transaction.set(processedEventRef, {
-                    eventId,
-                    processedAt: FieldValue.serverTimestamp(),
-                    type: event.type,
-                    matchedUsers: targets.length,
-                    correlationId
-                });
-
-                return { alreadyProcessed: false, matchedUsers: targets.length };
-            });
-
-            if (outcome.alreadyProcessed) {
-                logStructured('info', 'Stripe event already processed, skipping mutation', correlationId, { eventId });
-                return res.json({ received: true, already_processed: true });
-            }
-
-            if (outcome.matchedUsers === 0) {
-                logStructured('warn', 'Paid Stripe session had no matching Firebase user', correlationId, { eventId });
-            }
-        } catch (_) {
-            logStructured('error', 'Atomic Stripe purchase transaction failed', correlationId, { eventId });
-            return sendProblem(res, 500, 'Database Update Failed', 'Eroare actualizare bază de date.', '/stripeWebhook', correlationId);
-        }
-    } else if (event.type === 'customer.subscription.deleted' || event.type === 'invoice.payment_failed') {
-        const eventObj = event.data.object || {};
-        const stripeCustomerId = typeof eventObj.customer === 'string' && eventObj.customer.trim()
-            ? eventObj.customer.trim()
-            : null;
-        const nextStatus = event.type === 'customer.subscription.deleted' ? 'cancelled' : 'past_due';
-
-        try {
-            const outcome = await db.runTransaction(async (transaction) => {
-                const eventDoc = await transaction.get(processedEventRef);
-                if (eventDoc.exists) {
-                    return { alreadyProcessed: true, revokedCount: 0 };
-                }
-
-                let revokedCount = 0;
-                if (stripeCustomerId) {
-                    const snapshot = await transaction.get(usersRef.where('stripeCustomerId', '==', stripeCustomerId));
-                    snapshot.forEach((doc) => {
-                        revokedCount += 1;
-                        transaction.set(
-                            doc.ref,
-                            {
-                                isPro: false,
-                                status: nextStatus,
-                                subRevokedAt: FieldValue.serverTimestamp()
-                            },
-                            { merge: true }
-                        );
-                        const auditRef = db.collection('audit_logs').doc();
-                        transaction.set(auditRef, {
-                            action: 'SUBSCRIPTION_REVOKED',
-                            userId: doc.id,
-                            stripeCustomerMasked: maskIdentifier(stripeCustomerId),
-                            eventType: event.type,
-                            stripeEventId: eventId,
-                            correlationId,
-                            timestamp: FieldValue.serverTimestamp()
-                        });
-                    });
-                }
-
-                transaction.set(processedEventRef, {
-                    eventId,
-                    processedAt: FieldValue.serverTimestamp(),
-                    type: event.type,
-                    revokedCount,
-                    correlationId
-                });
-
-                return { alreadyProcessed: false, revokedCount };
-            });
-
-            if (outcome.alreadyProcessed) {
-                logStructured('info', 'Stripe revocation event already processed, skipping mutation', correlationId, { eventId });
-                return res.json({ received: true, already_processed: true });
-            }
-
-            logStructured('info', 'Processed subscription revocation event', correlationId, {
-                eventId,
-                eventType: event.type,
-                revokedCount: outcome.revokedCount
-            });
-        } catch (_) {
-            logStructured('error', 'Failed atomic subscription revocation in Firestore', correlationId, { eventId });
-            return sendProblem(res, 500, 'Subscription Revocation Failed', 'Eroare la revocarea abonamentului.', '/stripeWebhook', correlationId);
-        }
-    }
-
-    return res.json({ received: true });
-});
+// ════════════════════════════════════════════════════════════════
+// 1b. CHECKOUT SESSION (SEC-004: server-side session -> uid binding)
+// ════════════════════════════════════════════════════════════════
+exports.createCheckoutSession = functions.runWith({ maxInstances: 5 }).https.onRequest(createCheckoutSessionHandler(sharedDeps));
 
 // ════════════════════════════════════════════════════════════════
 // 2. GENERARE PDF ULTRA-SECURIZATĂ (Puppeteer Chromium Hardening)

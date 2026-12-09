@@ -26,8 +26,9 @@
             // Pasul 4: La "After payment" setează redirect:
             //    https://cvsmartats.web.app/?session_id={CHECKOUT_SESSION_ID}
             // Pasul 5: Înlocuiește URL-urile de mai jos:
-            var STRIPE_URL_MONTHLY = 'https://buy.stripe.com/7sY4gCc6e7kmgaDd3t3oA00';
-            var STRIPE_URL_ONETIME = 'https://buy.stripe.com/cNidRc3zI346cYrbZp3oA02';
+            // SEC-004: Payment Links au fost înlocuite cu sesiuni Checkout create pe server
+            // (/api/create-checkout-session), legate de UID-ul autentificat; prețurile vin din config server.
+            var CHECKOUT_SESSION_URL = '/api/create-checkout-session';
             // Stripe Billing Portal — pentru ca utilizatorii să-și gestioneze/anuleze abonamentul
             // Activează în Stripe Dashboard > Customer Portal
             var STRIPE_BILLING_PORTAL = 'https://billing.stripe.com/p/login/7sY4gCc6e7kmgaDd3t3oA00';
@@ -194,7 +195,7 @@
                     toastImportErr: 'Fișierul JSON importat este corupt sau invalid.',
                     toastCopied: 'CV copiat în clipboard ca text simplu! ✅',
                     toastPaid: 'Plata a fost înregistrată! Verificăm și sincronizăm statutul contului...',
-                    toastStripeNotSet: 'URL-ul Stripe nu a fost setat încă în codul sursă!',
+                    toastStripeNotSet: 'Plata nu a putut fi inițiată. Încearcă din nou mai târziu.',
                     toastProfilCreat: ' a fost creat!', toastProfilRedenumit: 'Profil redenumit cu succes!',
                     toastProfilSters: 'Profilul selectat a fost șters.',
                     toastProfilUnic: 'Nu poți șterge unicul profil activ!',
@@ -329,7 +330,7 @@
                     toastImportErr: 'The JSON file is corrupted or invalid.',
                     toastCopied: 'CV copied to clipboard as plain text! ✅',
                     toastPaid: 'Payment recorded! Verifying and syncing your account status...',
-                    toastStripeNotSet: 'Stripe URL has not been set in the source code yet!',
+                    toastStripeNotSet: 'Payment could not be started. Please try again later.',
                     toastProfilCreat: ' has been created!', toastProfilRedenumit: 'Profile renamed successfully!',
                     toastProfilSters: 'Selected profile deleted.',
                     toastProfilUnic: 'You cannot delete the only active profile!',
@@ -932,16 +933,32 @@
                             openModal($('loginModal'));
                             return;
                         }
-                        // Construiește URL-ul Stripe cu firebase UID
-                        var url = self.selectedPlan === 'onetime' ? STRIPE_URL_ONETIME : STRIPE_URL_MONTHLY;
-                        if (!url || url.startsWith('LIPESTE')) {
-                            self.toast(t('toastStripeNotSet'), 'error');
-                            return;
-                        }
-                        // Adaugă UID-ul Firebase ca parametru client_reference_id
-                        var sep = url.indexOf('?') > -1 ? '&' : '?';
-                        url = url + sep + 'client_reference_id=' + encodeURIComponent(self.currentUser.uid);
-                        window.location.href = url;
+                        // SEC-004: sesiunea Checkout este creată pe server; clientul trimite doar planul ales.
+                        var payBtn = $('proPayBtn');
+                        payBtn.disabled = true;
+                        (async function() {
+                            try {
+                                var headers = await buildApiHeaders(self.currentUser, false);
+                                var resp = await fetch(CHECKOUT_SESSION_URL, {
+                                    method: 'POST',
+                                    signal: AbortSignal.timeout(20000),
+                                    headers: headers,
+                                    body: JSON.stringify({ plan: self.selectedPlan === 'onetime' ? 'onetime' : 'monthly' })
+                                });
+                                var payload = null;
+                                try { payload = await resp.json(); } catch (_) {}
+                                if (!resp.ok || !payload || typeof payload.url !== 'string' || payload.url.indexOf('https://checkout.stripe.com/') !== 0) {
+                                    self.toast((payload && (payload.detail || payload.error)) || t('toastStripeNotSet'), 'error');
+                                    return;
+                                }
+                                window.location.href = payload.url;
+                            } catch (e) {
+                                console.error('Checkout error:', e);
+                                self.toast(t('toastStripeNotSet'), 'error');
+                            } finally {
+                                payBtn.disabled = false;
+                            }
+                        })();
                     });
                     pm.addEventListener('click',function(e){if(e.target===pm)closeModal(pm);});
 

@@ -43,6 +43,10 @@
         "function": "stripeWebhook"
       },
       {
+        "source": "/api/create-checkout-session",
+        "function": "createCheckoutSession"
+      },
+      {
         "source": "**",
         "destination": "/index.html"
       }
