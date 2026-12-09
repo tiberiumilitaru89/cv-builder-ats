@@ -37,6 +37,8 @@ const SUPPORTED_STRIPE_EVENTS = new Set([
     'charge.dispute.created'
 ]);
 const CHECKOUT_EVENTS = new Set(['checkout.session.completed', 'checkout.session.async_payment_succeeded']);
+/** Verification failures that are expected duplicates (recorded, 200) rather than alerts (5xx + retry). */
+const BENIGN_CHECKOUT_REJECTIONS = new Set(['already_fulfilled']);
 
 /**
  * Maps a Stripe Subscription status to the user-doc update (customer.subscription.updated).
@@ -95,6 +97,8 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
             const marker = await tx.get(markerRef);
             if (marker.exists) return { outcome: 'already_processed' };
             const result = await body(tx);
+            // retry=true: nothing was written; no marker so Stripe redelivers (handler answers 5xx).
+            if (result.retry) return result;
             tx.create(markerRef, {
                 eventId: event.id,
                 type: event.type,
@@ -136,8 +140,19 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                 : { ok: false, reason: String(pre.reason) };
 
             if (!verdict.ok) {
-                audit(tx, { action: 'CHECKOUT_REJECTED', reason: verdict.reason, stripeEventId: event.id }, ctx.correlationId);
-                return { outcome: 'rejected', reason: verdict.reason };
+                if (!binding) {
+                    // Paid session without server-side binding (e.g. a legacy Payment Link): never fulfilled
+                    // automatically; recorded + high-severity alert for manual handling (session id only, no PII).
+                    audit(tx, { action: 'CHECKOUT_UNBOUND_ALERT', reason: verdict.reason, sessionId, stripeEventId: event.id }, ctx.correlationId);
+                    return { outcome: 'unbound_alert', reason: verdict.reason, sessionId, alert: 'STRIPE_UNBOUND_PAID_SESSION' };
+                }
+                if (BENIGN_CHECKOUT_REJECTIONS.has(verdict.reason)) {
+                    audit(tx, { action: 'CHECKOUT_DUPLICATE', reason: verdict.reason, sessionId, stripeEventId: event.id }, ctx.correlationId);
+                    return { outcome: 'duplicate_session', reason: verdict.reason };
+                }
+                // Bound + paid but inconsistent with the binding/catalog: do NOT mark processed; 5xx so Stripe
+                // retries while the alert is investigated (no writes in this transaction).
+                return { outcome: 'verification_failed', reason: verdict.reason, sessionId, retry: true, alert: 'STRIPE_CHECKOUT_VERIFICATION_FAILED' };
             }
 
             const userRef = users().doc(verdict.uid);
@@ -407,8 +422,20 @@ function createStripeWebhookHandler(deps) {
         }
         try {
             const result = await deps.processor.processEvent(event, { stripe, catalog, correlationId });
-            const level = result.outcome === 'rejected' ? 'error' : 'info';
-            deps.log(level, 'Stripe event processed', correlationId, { eventId: event.id, eventType: event.type, outcome: result.outcome, reason: result.reason });
+            if (result.alert) {
+                deps.log('error', `ALERT ${result.alert}`, correlationId, {
+                    alert: result.alert,
+                    severity: 'high',
+                    eventId: event.id,
+                    eventType: event.type,
+                    sessionId: result.sessionId,
+                    reason: result.reason
+                });
+            }
+            if (result.retry) {
+                return sendProblem(res, 500, 'Webhook Verification Failed', 'Eveniment neconfirmat; va fi reîncercat.', PATH, correlationId);
+            }
+            deps.log('info', 'Stripe event processed', correlationId, { eventId: event.id, eventType: event.type, outcome: result.outcome, reason: result.reason });
             return res.json({ received: true, outcome: result.outcome });
         } catch (_) {
             deps.log('error', 'Stripe event processing failed', correlationId, { eventId: event.id, eventType: event.type });
@@ -471,6 +498,8 @@ function createCheckoutSessionHandler(deps) {
             client_reference_id: guard.uid,
             metadata: { firebaseUid: guard.uid, plan: planKey },
             allow_promotion_codes: false,
+            // Adaptive Pricing would charge a converted local-currency amount -> exact amount/currency checks fail.
+            adaptive_pricing: { enabled: false },
             success_url: `${baseUrl}/?session_id={CHECKOUT_SESSION_ID}`,
             cancel_url: `${baseUrl}/?checkout=cancelled`
         };

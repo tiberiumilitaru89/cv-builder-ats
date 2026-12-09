@@ -146,6 +146,7 @@ test('SEC-004: createCheckoutSession binds the Stripe session to the authenticat
     assert.equal(params.client_reference_id, 'alice');
     assert.deepEqual(params.line_items, [{ price: 'price_onetime456', quantity: 1 }], 'client cannot choose the price');
     assert.equal(params.allow_promotion_codes, false);
+    assert.deepEqual(params.adaptive_pricing, { enabled: false }, 'no FX-converted amounts');
     assert.equal(params.mode, 'payment');
     assert.ok(opts.idempotencyKey);
     const binding = db.read('checkout_sessions/cs_test_1');
@@ -256,10 +257,10 @@ test('SEC-004/SEC-003: one-time purchase fulfilled once, credits +1, no stripeCu
     const res = mockRes();
     await handler(signedReq(evt('evt_buy_async', 'checkout.session.async_payment_succeeded', paidSession())), res);
     assert.equal(db.read('users/alice').exportCredits, 1);
-    assert.equal(db.read('processed_stripe_events/evt_buy_async').outcome, 'rejected');
+    assert.equal(db.read('processed_stripe_events/evt_buy_async').outcome, 'duplicate_session');
 });
 
-test('SEC-004: tampered / unbound sessions are rejected and recorded, never fulfilled', async () => {
+test('SEC-004: tampered bound sessions -> 500 + alert (no marker); unbound -> 200 + high-severity alert; never fulfilled', async () => {
     const cases = [
         { name: 'unbound (legacy Payment Link)', bind: false, session: paidSession(), items: [line('price_onetime456', 300)] },
         { name: 'uid in client_reference_id differs from creator', bind: true, session: paidSession({ client_reference_id: 'victim' }), items: [line('price_onetime456', 300)] },
@@ -270,14 +271,27 @@ test('SEC-004: tampered / unbound sessions are rejected and recorded, never fulf
     for (const [i, c] of cases.entries()) {
         const db = new FakeFirestore();
         if (c.bind) await seedBinding(db, 'cs_test_1', 'onetime');
-        const handler = makeWebhook(db, fakeStripe({ lineItems: { cs_test_1: c.items } }));
+        const logs = [];
+        const handler = makeWebhook(db, fakeStripe({ lineItems: { cs_test_1: c.items } }), {
+            log: (level, msg, cid, data) => logs.push({ level, msg, data })
+        });
         const res = mockRes();
         await handler(signedReq(evt(`evt_bad_${i}`, 'checkout.session.completed', c.session)), res);
-        assert.equal(res.statusCode, 200, c.name);
-        assert.equal(res.body.outcome, 'rejected', c.name);
         assert.equal(db.read('users/alice'), undefined, `${c.name}: no user mutation`);
         assert.equal(db.read('users/victim'), undefined, `${c.name}: no victim mutation`);
-        assert.ok(db.list('audit_logs').some((a) => a.action === 'CHECKOUT_REJECTED'), c.name);
+        if (c.bind) {
+            assert.equal(res.statusCode, 500, `${c.name}: Stripe must retry`);
+            assert.equal(db.read(`processed_stripe_events/evt_bad_${i}`), undefined, `${c.name}: not marked processed`);
+            assert.equal(db.read('checkout_sessions/cs_test_1').status, 'created', `${c.name}: binding untouched`);
+            assert.ok(logs.some((l) => l.level === 'error' && l.data && l.data.alert === 'STRIPE_CHECKOUT_VERIFICATION_FAILED'), c.name);
+        } else {
+            assert.equal(res.statusCode, 200, c.name);
+            assert.equal(res.body.outcome, 'unbound_alert', c.name);
+            assert.ok(db.list('audit_logs').some((a) => a.action === 'CHECKOUT_UNBOUND_ALERT' && a.sessionId === 'cs_test_1'), c.name);
+            const alert = logs.find((l) => l.data && l.data.alert === 'STRIPE_UNBOUND_PAID_SESSION');
+            assert.ok(alert && alert.data.severity === 'high' && alert.data.sessionId === 'cs_test_1', c.name);
+            assert.ok(!JSON.stringify(alert).includes('@'), `${c.name}: no PII (email) in alert`);
+        }
     }
 });
 
@@ -430,3 +444,4 @@ test('ordering: customer.subscription.updated maps status and respects ordering'
     await handler(signedReq(evtAt('evt_u3_new', 'customer.subscription.updated', { id: 'sub_u3', customer: 'cus_u3', status: 'active' }, 30)), res);
     assert.equal(db.read('users/u3').isPro, true);
 });
+
