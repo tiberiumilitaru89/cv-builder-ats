@@ -63,6 +63,26 @@
             } catch(e) { console.warn('Firebase init error:', e); }
 
             /**
+             * Server PDF export refused for auth reasons (401/403: not signed in, anonymous export disabled,
+             * App Check failure, revoked token). Returns the user-facing message; the caller falls back to print.
+             * @param {number} status
+             * @param {boolean} signedIn
+             * @param {string} lang
+             * @returns {string | null} null when the status is not an auth refusal
+             */
+            function pdfAuthFallbackMessage(status, signedIn, lang) {
+                if (status !== 401 && status !== 403) return null;
+                if (!signedIn) {
+                    return lang === 'ro'
+                        ? 'Exportul PDF de pe server necesită autentificare. Se deschide exportul nativ al browserului (Salvează ca PDF)...'
+                        : 'Server PDF export requires sign-in. Opening the browser print dialog (Save as PDF)...';
+                }
+                return lang === 'ro'
+                    ? 'Sesiunea nu a putut fi verificată pentru exportul de pe server. Se deschide exportul nativ al browserului...'
+                    : 'Your session could not be verified for server export. Opening the browser print dialog...';
+            }
+
+            /**
              * SEC-001: Headers for same-origin /api/* calls — App Check token (if configured) + Firebase ID token.
              * @param {any} user
              * @param {boolean} forceRefresh
@@ -1146,6 +1166,12 @@
                                 const errPayload = await response.json();
                                 problemDetail = errPayload.detail || errPayload.error || '';
                             } catch (_) {}
+                            const authFallback = pdfAuthFallbackMessage(response.status, !!self.currentUser, currentLang);
+                            if (authFallback) {
+                                self.toast(authFallback, 'info');
+                                setTimeout(function() { window.print(); }, 600);
+                                return;
+                            }
                             if (response.status >= 400 && response.status < 500) {
                                 self.toast(problemDetail || ('Eroare cerere export (' + response.status + ').'), 'error');
                                 return;
