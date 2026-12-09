@@ -16,5 +16,9 @@
     "node": "22"
   },
   "private": true,
-  "main": "index.js"
+  "main": "index.js",
+  "overrides": {
+    "websocket-driver": "0.8.3",
+    "websocket-extensions": "0.3.0"
+  }
 }
