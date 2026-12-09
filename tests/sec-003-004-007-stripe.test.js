@@ -38,7 +38,7 @@ function mockRes() {
     });
 }
 
-function fakeStripe({ lineItems = {}, charges = {}, created = [], invoicePayments = {}, invoices = {}, sessionsBy = {}, fixedSessionId = null } = {}) {
+function fakeStripe({ lineItems = {}, charges = {}, created = [], invoicePayments = {}, invoices = {}, sessionsBy = {}, fixedSessionId = null, subStatuses = {}, cancelledSubs = [] } = {}) {
     let n = 0;
     return {
         webhooks: realStripe.webhooks,
@@ -67,7 +67,10 @@ function fakeStripe({ lineItems = {}, charges = {}, created = [], invoicePayment
             }
         },
         invoices: { async retrieve(id) { return invoices[id]; } },
-        subscriptions: { async cancel() { return {}; } }
+        subscriptions: {
+            async retrieve(id) { return { id, status: subStatuses[id] || 'active' }; },
+            async cancel(id) { cancelledSubs.push(id); subStatuses[id] = 'canceled'; return { id, status: 'canceled' }; }
+        }
     };
 }
 
@@ -544,4 +547,58 @@ test('SEC-004: binding is written with create(); an existing binding is never ov
     assert.equal(db.read('checkout_sessions/cs_fixed').uid, 'mallory');
     const src = fs.readFileSync(path.join(__dirname, '..', 'functions', 'stripe-billing.js'), 'utf8');
     assert.ok(/bindingRef\.create\(/.test(src));
+});
+
+// ── Re-review: reversed subscriptions + dead letters ───────────────
+test('reversal: dispute -> newer subscription.updated(active) stays non-PRO; Stripe subscription cancelled once', async () => {
+    const db = new FakeFirestore();
+    db.seed('users/dan', { isPro: true, status: 'active', stripeCustomerId: 'cus_dan', subscriptionId: 'sub_dan', subscriptionEventCreated: 100 });
+    const cancelledSubs = [];
+    const stripe = fakeStripe({
+        charges: { ch_dan: { customer: 'cus_dan', payment_intent: 'pi_dan' } },
+        invoicePayments: { pi_dan: 'in_dan' },
+        invoices: { in_dan: { id: 'in_dan', parent: { subscription_details: { subscription: 'sub_dan' } } } },
+        cancelledSubs
+    });
+    const handler = makeWebhook(db, stripe);
+    let res = mockRes();
+    await handler(signedReq(evtAt('evt_dan_dispute', 'charge.dispute.created', { charge: 'ch_dan' }, 200)), res);
+    assert.equal(res.body.outcome, 'subscription_revoked');
+    assert.equal(db.read('users/dan').status, 'disputed');
+    assert.deepEqual(cancelledSubs, ['sub_dan'], 'subscription cancelled in Stripe');
+    // Portal toggle (cancel_at_period_end) emits a newer updated(active): must NOT re-grant.
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_dan_upd', 'customer.subscription.updated', { id: 'sub_dan', customer: 'cus_dan', status: 'active' }, 300)), res);
+    assert.equal(res.body.outcome, 'skipped_reversed');
+    assert.equal(db.read('users/dan').isPro, false);
+    assert.equal(db.read('users/dan').status, 'disputed');
+    // Dunning update (past_due) must not erase the reversed marker either.
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_dan_pd', 'customer.subscription.updated', { id: 'sub_dan', customer: 'cus_dan', status: 'past_due' }, 310)), res);
+    assert.equal(db.read('users/dan').status, 'disputed');
+    // A second reversal event is idempotent towards Stripe (already canceled -> no second cancel).
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_dan_refund', 'charge.refunded', { refunded: true, payment_intent: 'pi_dan', customer: 'cus_dan' }, 320)), res);
+    assert.deepEqual(cancelledSubs, ['sub_dan']);
+});
+
+test('reversal: dispute -> newer invoice.paid re-grants PRO (real payment)', async () => {
+    const db = new FakeFirestore();
+    db.seed('users/eve', { isPro: true, status: 'active', stripeCustomerId: 'cus_eve', subscriptionId: 'sub_eve', subscriptionEventCreated: 100 });
+    const stripe = fakeStripe({
+        charges: { ch_eve: { customer: 'cus_eve', payment_intent: 'pi_eve' } },
+        invoicePayments: { pi_eve: 'in_eve' },
+        invoices: { in_eve: { id: 'in_eve', parent: { subscription_details: { subscription: 'sub_eve' } } } }
+    });
+    const handler = makeWebhook(db, stripe);
+    let res = mockRes();
+    await handler(signedReq(evtAt('evt_eve_dispute', 'charge.dispute.created', { charge: 'ch_eve' }, 200)), res);
+    assert.equal(db.read('users/eve').isPro, false);
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_eve_old_paid', 'invoice.paid', { subscription: 'sub_eve', customer: 'cus_eve' }, 150)), res);
+    assert.equal(db.read('users/eve').isPro, false, 'older invoice.paid ignored');
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_eve_paid', 'invoice.paid', { subscription: 'sub_eve', customer: 'cus_eve' }, 400)), res);
+    assert.equal(db.read('users/eve').isPro, true);
+    assert.equal(db.read('users/eve').status, 'active');
 });

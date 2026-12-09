@@ -39,6 +39,9 @@ const SUPPORTED_STRIPE_EVENTS = new Set([
 const CHECKOUT_EVENTS = new Set(['checkout.session.completed', 'checkout.session.async_payment_succeeded']);
 /** Verification failures that are expected duplicates (recorded, 200) rather than alerts (5xx + retry). */
 const BENIGN_CHECKOUT_REJECTIONS = new Set(['already_fulfilled']);
+/** User statuses set by a full refund / dispute: only a newer invoice.paid (or cancellation) may leave them. */
+const REVERSED_STATUSES = new Set(['refunded', 'disputed']);
+const TERMINAL_SUBSCRIPTION_STATUSES = new Set(['canceled', 'incomplete_expired']);
 
 /**
  * Maps a Stripe Subscription status to the user-doc update (customer.subscription.updated).
@@ -131,7 +134,7 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
         }
         const sessionId = str(session.id) || 'missing_session_id';
 
-        return runIdempotent(event, ctx.correlationId, async (tx) => {
+        const result = await runIdempotent(event, ctx.correlationId, async (tx) => {
             const bindingRef = db.collection('checkout_sessions').doc(sessionId);
             const bindingSnap = await tx.get(bindingRef);
             const binding = bindingSnap.exists ? bindingSnap.data() : null;
@@ -212,6 +215,7 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
             }, ctx.correlationId);
             return { outcome: 'fulfilled', plan: verdict.plan, uid: verdict.uid };
         });
+        return result;
     }
 
     /**
@@ -221,7 +225,10 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
      * @param {any} event @param {string} correlationId @param {{ subscriptionId: string | null, customerId: string | null }} ids
      * @param {Record<string, unknown>} update @param {string} action
      */
-    function updateBySubscription(event, correlationId, ids, update, action) {
+    function updateBySubscription(event, correlationId, ids, update, action, opts = {}) {
+        // opts.fromReversed: may this event move a user out of `refunded`/`disputed`? Only a newer invoice.paid
+        // (re-grant after a real payment) or a terminal cancellation may; portal toggles / dunning updates may not.
+        const fromReversed = opts.fromReversed === true;
         if (!ids.subscriptionId) return Promise.resolve({ outcome: 'ignored_no_subscription' });
         return runIdempotent(event, correlationId, async (tx) => {
             const snap = await tx.get(users().where('subscriptionId', '==', ids.subscriptionId).limit(5));
@@ -229,6 +236,7 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
             let matched = 0;
             let skippedCustomerMismatch = 0;
             let skippedStale = 0;
+            let skippedReversed = 0;
             snap.forEach((doc) => {
                 const data = doc.data() || {};
                 if (ids.customerId && data.stripeCustomerId && data.stripeCustomerId !== ids.customerId) {
@@ -238,6 +246,10 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                 const lastCreated = Number(data.subscriptionEventCreated) || 0;
                 if (eventCreated < lastCreated || data.status === 'cancelled') {
                     skippedStale += 1;
+                    return;
+                }
+                if (REVERSED_STATUSES.has(String(data.status)) && !fromReversed) {
+                    skippedReversed += 1;
                     return;
                 }
                 matched += 1;
@@ -250,7 +262,8 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                     stripeEventId: event.id
                 }, correlationId);
             });
-            return { outcome: matched ? 'updated' : (skippedStale ? 'skipped_stale' : 'no_match'), matched, skippedCustomerMismatch, skippedStale };
+            const outcome = matched ? 'updated' : (skippedStale ? 'skipped_stale' : (skippedReversed ? 'skipped_reversed' : 'no_match'));
+            return { outcome, matched, skippedCustomerMismatch, skippedStale, skippedReversed };
         });
     }
 
@@ -343,6 +356,27 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
     }
 
     /**
+     * Explicit policy: a FULL refund or a dispute of a subscription charge cancels the Stripe Subscription
+     * immediately so the customer is not billed again. Idempotent (retrieve first; cancel only if not terminal);
+     * runs before the Firestore transaction so a failure -> 5xx -> Stripe retries the whole event.
+     * @param {any} stripe @param {string | null} subscriptionId
+     * @returns {Promise<boolean>} true if a cancel call was made
+     */
+    async function cancelSubscriptionAfterReversal(stripe, subscriptionId) {
+        if (!subscriptionId) return false;
+        let sub;
+        try {
+            sub = await stripe.subscriptions.retrieve(subscriptionId);
+        } catch (err) {
+            if (err && typeof err === 'object' && /** @type {any} */ (err).code === 'resource_missing') return false;
+            throw err;
+        }
+        if (TERMINAL_SUBSCRIPTION_STATUSES.has(String(sub && sub.status))) return false;
+        await stripe.subscriptions.cancel(subscriptionId);
+        return true;
+    }
+
+    /**
      * Resolves what a charge paid for, from Stripe (outside the transaction; errors -> 5xx -> Stripe retries).
      * @param {any} stripe @param {any} charge
      */
@@ -386,7 +420,7 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                     return updateBySubscription(event, ctx.correlationId, {
                         subscriptionId: extractInvoiceSubscriptionId(obj),
                         customerId: str(obj.customer)
-                    }, { isPro: true, status: 'active', lastInvoicePaidAt: FieldValue.serverTimestamp() }, 'SUBSCRIPTION_RENEWED');
+                    }, { isPro: true, status: 'active', lastInvoicePaidAt: FieldValue.serverTimestamp() }, 'SUBSCRIPTION_RENEWED', { fromReversed: true });
                 case 'invoice.payment_failed':
                     return updateBySubscription(event, ctx.correlationId, {
                         subscriptionId: extractInvoiceSubscriptionId(obj),
@@ -396,7 +430,7 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                     return updateBySubscription(event, ctx.correlationId, {
                         subscriptionId: str(obj.id),
                         customerId: str(obj.customer)
-                    }, { isPro: false, status: 'cancelled', subRevokedAt: FieldValue.serverTimestamp() }, 'SUBSCRIPTION_REVOKED');
+                    }, { isPro: false, status: 'cancelled', subRevokedAt: FieldValue.serverTimestamp() }, 'SUBSCRIPTION_REVOKED', { fromReversed: true });
                 case 'customer.subscription.updated': {
                     const mapped = subscriptionStatusUpdate(obj.status);
                     if (!mapped) return { outcome: 'ignored_status' };
@@ -405,18 +439,22 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                         customerId: str(obj.customer)
                     }, mapped.isPro
                         ? { ...mapped }
-                        : { ...mapped, subRevokedAt: FieldValue.serverTimestamp() }, mapped.isPro ? 'SUBSCRIPTION_UPDATED_ACTIVE' : 'SUBSCRIPTION_UPDATED_INACTIVE');
+                        : { ...mapped, subRevokedAt: FieldValue.serverTimestamp() }, mapped.isPro ? 'SUBSCRIPTION_UPDATED_ACTIVE' : 'SUBSCRIPTION_UPDATED_INACTIVE',
+                    // Never PRO again from refunded/disputed via an update (e.g. cancel_at_period_end toggle); only cancellation.
+                    { fromReversed: mapped.status === 'cancelled' });
                 }
                 case 'charge.refunded': {
                     if (obj.refunded !== true) return { outcome: 'ignored_partial_refund' };
                     const ids = await resolveCharge(ctx.stripe, obj);
-                    return reverseCharge(event, ctx.correlationId, { ...ids, reason: 'refunded' });
+                    const cancelled = await cancelSubscriptionAfterReversal(ctx.stripe, ids.subscriptionId);
+                    return { ...(await reverseCharge(event, ctx.correlationId, { ...ids, reason: 'refunded' })), subscriptionCancelled: cancelled };
                 }
                 case 'charge.dispute.created': {
                     const chargeId = typeof obj.charge === 'string' ? obj.charge : (obj.charge && obj.charge.id) || null;
                     const charge = chargeId ? await ctx.stripe.charges.retrieve(chargeId) : { payment_intent: obj.payment_intent };
                     const ids = await resolveCharge(ctx.stripe, { ...charge, payment_intent: (charge && charge.payment_intent) || obj.payment_intent });
-                    return reverseCharge(event, ctx.correlationId, { ...ids, reason: 'disputed' });
+                    const cancelled = await cancelSubscriptionAfterReversal(ctx.stripe, ids.subscriptionId);
+                    return { ...(await reverseCharge(event, ctx.correlationId, { ...ids, reason: 'disputed' })), subscriptionCancelled: cancelled };
                 }
                 default:
                     return { outcome: 'ignored_type' };
