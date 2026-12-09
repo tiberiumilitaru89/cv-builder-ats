@@ -30,6 +30,19 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // SEC-004/006/007/001: colecții interne scrise exclusiv de Admin SDK (TTL pe câmpul expireAt)
+    match /checkout_sessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /stripe_payments/{paymentIntentId} {
+      allow read, write: if false;
+    }
+
+    match /rate_limits/{bucketId} {
+      allow read, write: if false;
+    }
+
     // Blocare implicită pentru orice altă colecție nedeclarată
     match /{document=**} {
       allow read, write: if false;
