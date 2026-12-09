@@ -270,7 +270,69 @@ function hasValidMagicBytes(buffer, type) {
 }
 
 /**
- * Validates photo strictly as a base64 raster data-URI with matching binary Magic Bytes.
+ * SEC-005: Parses raster headers (PNG IHDR, JPEG SOFn, WebP VP8/VP8L/VP8X) to obtain real dimensions.
+ * Returns null for anything it cannot fully parse (fail-closed).
+ * @param {Buffer} buf
+ * @returns {{ type: 'png' | 'jpeg' | 'webp', width: number, height: number } | null}
+ */
+function inspectRasterImage(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 24) return null;
+    // PNG: 8-byte signature + IHDR as first chunk
+    if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))) {
+        if (buf.subarray(12, 16).toString('ascii') !== 'IHDR') return null;
+        return { type: 'png', width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    // JPEG: walk segments until a Start-Of-Frame marker
+    if (buf[0] === 0xFF && buf[1] === 0xD8) {
+        const SOF = new Set([0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF]);
+        let i = 2;
+        while (i + 9 < buf.length) {
+            if (buf[i] !== 0xFF) return null;
+            const marker = buf[i + 1];
+            if (marker === 0xFF) { i += 1; continue; }
+            if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { i += 2; continue; }
+            if (marker === 0xD9 || marker === 0xDA) return null; // EOI / SOS before SOF
+            if (SOF.has(marker)) {
+                return { type: 'jpeg', height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+            }
+            const segLen = buf.readUInt16BE(i + 2);
+            if (segLen < 2) return null;
+            i += 2 + segLen;
+        }
+        return null;
+    }
+    // WebP: RIFF container
+    if (buf.length >= 30 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+        const chunk = buf.subarray(12, 16).toString('ascii');
+        if (chunk === 'VP8 ') {
+            if (buf[23] !== 0x9D || buf[24] !== 0x01 || buf[25] !== 0x2A) return null;
+            return { type: 'webp', width: buf.readUInt16LE(26) & 0x3FFF, height: buf.readUInt16LE(28) & 0x3FFF };
+        }
+        if (chunk === 'VP8L') {
+            if (buf[20] !== 0x2F) return null;
+            const b0 = buf[21], b1 = buf[22], b2 = buf[23], b3 = buf[24];
+            return {
+                type: 'webp',
+                width: 1 + (((b1 & 0x3F) << 8) | b0),
+                height: 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+            };
+        }
+        if (chunk === 'VP8X') {
+            return { type: 'webp', width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+        }
+    }
+    return null;
+}
+
+const MAX_PHOTO_DECODED_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB decoded
+const MAX_PHOTO_DIMENSION = 4096;
+const MAX_PHOTO_PIXELS = 4096 * 4096;
+
+/**
+ * Validates photo strictly as a base64 raster data-URI.
+ * SEC-005: the whole payload is decoded (canonical base64 only), magic bytes + real header dimensions are
+ * verified against the declared type, and decoded size / pixel count are capped (decompression-bomb guard).
+ * The returned value is re-serialized from the decoded bytes (canonical form), never the raw input.
  * Rejects all http/https/svg/script URLs to make Puppeteer SSRF impossible.
  * @param {unknown} url
  * @returns {string}
@@ -280,15 +342,104 @@ function sanitizePhotoUrl(url) {
     const trimmed = url.trim();
     if (trimmed.length > MAX_PHOTO_DATA_URI_LENGTH) return '';
 
-    const dataMatch = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
-    if (dataMatch) {
-        const imgType = dataMatch[1].toLowerCase();
-        const b64Sample = dataMatch[2].slice(0, 64);
-        const buf = Buffer.from(b64Sample, 'base64');
-        return hasValidMagicBytes(buf, imgType) ? trimmed : '';
-    }
+    const dataMatch = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/i);
+    if (!dataMatch) return '';
 
-    return '';
+    const declared = dataMatch[1].toLowerCase() === 'jpg' ? 'jpeg' : dataMatch[1].toLowerCase();
+    const b64 = dataMatch[2];
+    if (b64.length % 4 !== 0) return '';
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length === 0 || buf.length > MAX_PHOTO_DECODED_BYTES) return '';
+    if (buf.toString('base64') !== b64) return ''; // non-canonical / smuggled base64
+    if (!hasValidMagicBytes(buf, declared)) return '';
+
+    const info = inspectRasterImage(buf);
+    if (!info || info.type !== declared) return '';
+    if (
+        !Number.isInteger(info.width) || !Number.isInteger(info.height) ||
+        info.width < 1 || info.height < 1 ||
+        info.width > MAX_PHOTO_DIMENSION || info.height > MAX_PHOTO_DIMENSION ||
+        info.width * info.height > MAX_PHOTO_PIXELS
+    ) {
+        return '';
+    }
+    return `data:image/${declared};base64,${buf.toString('base64')}`;
+}
+
+// ════════════════════════════════════════════════════════════════
+// SEC-005: Headless Chromium launch flags & network allowlist
+// ════════════════════════════════════════════════════════════════
+const FORBIDDEN_CHROMIUM_FLAGS = new Set([
+    '--disable-web-security',
+    '--disable-site-isolation-trials',
+    '--allow-running-insecure-content',
+    '--enable-unsafe-swiftshader',
+    '--use-angle',
+    '--use-gl',
+    '--remote-debugging-port',
+    '--remote-debugging-address',
+    '--user-data-dir'
+]);
+const FORBIDDEN_DISABLED_FEATURES = new Set(['isolateorigins', 'site-per-process']);
+const FORBIDDEN_ENABLED_FEATURES = new Set(['sharedarraybuffer']);
+const HARDENED_CHROMIUM_FLAGS = [
+    '--no-sandbox', // required: Cloud Functions gen1 sandbox has no user namespaces; JS is disabled + network blocked
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--disable-webgl',
+    '--no-first-run',
+    '--no-zygote',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-sync',
+    '--disable-default-apps'
+];
+
+/**
+ * Removes security-degrading flags (e.g. --disable-web-security, site isolation opt-outs) from
+ * @sparticuz/chromium defaults and appends the hardened baseline. Order-preserving, de-duplicated.
+ * @param {unknown} baseArgs
+ * @returns {string[]}
+ */
+function buildChromiumArgs(baseArgs) {
+    const out = [];
+    const seen = new Set();
+    const push = (arg) => {
+        if (!seen.has(arg)) {
+            seen.add(arg);
+            out.push(arg);
+        }
+    };
+    const source = Array.isArray(baseArgs) ? baseArgs : [];
+    for (const raw of [...source, ...HARDENED_CHROMIUM_FLAGS]) {
+        if (typeof raw !== 'string' || !raw.startsWith('--')) continue;
+        const eq = raw.indexOf('=');
+        const name = (eq === -1 ? raw : raw.slice(0, eq)).toLowerCase();
+        if (FORBIDDEN_CHROMIUM_FLAGS.has(name)) continue;
+        if (name === '--disable-features' || name === '--enable-features') {
+            const forbidden = name === '--disable-features' ? FORBIDDEN_DISABLED_FEATURES : FORBIDDEN_ENABLED_FEATURES;
+            const kept = raw.slice(eq + 1).split(',').map((f) => f.trim()).filter((f) => f && !forbidden.has(f.toLowerCase()));
+            if (kept.length) push(`${raw.slice(0, eq)}=${kept.join(',')}`);
+            continue;
+        }
+        push(raw);
+    }
+    return out;
+}
+
+/**
+ * Network allowlist for the PDF renderer: only the initial about:blank document and raster data: images.
+ * Everything else (http(s), file:, ws:, data:text/html, data:image/svg+xml, blob:) is aborted.
+ * @param {unknown} url
+ * @returns {boolean}
+ */
+function isAllowedRenderRequest(url) {
+    if (typeof url !== 'string') return false;
+    const lower = url.toLowerCase();
+    if (lower === 'about:blank') return true;
+    return /^data:image\/(png|jpeg|jpg|webp);base64,/.test(lower);
 }
 
 /**
@@ -644,7 +795,12 @@ module.exports = {
     escapeHtml,
     isPrivateOrInternalUrl,
     hasValidMagicBytes,
+    inspectRasterImage,
     sanitizePhotoUrl,
+    MAX_PHOTO_DECODED_BYTES,
+    MAX_PHOTO_DIMENSION,
+    buildChromiumArgs,
+    isAllowedRenderRequest,
     safeHttpUrl,
     validateAndSanitizeCvData,
     maskIdentifier,

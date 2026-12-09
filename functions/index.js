@@ -24,6 +24,8 @@ const {
     validateAndSanitizeCvData,
     maskIdentifier,
     evaluateStripeCheckoutSession,
+    buildChromiumArgs,
+    isAllowedRenderRequest,
     getStripeCatalog,
     isAppCheckEnforced,
     resolveAppBaseUrl,
@@ -188,10 +190,16 @@ const sharedDeps = {
     log: logStructured
 };
 
+// SEC-005: Optional dedicated least-privilege service account for the PDF renderer, resolved at deploy time
+// from the functions dotenv config (PDF_SERVICE_ACCOUNT=<name>@<project>.iam.gserviceaccount.com). Unset = default SA.
+const pdfServiceAccount = (process.env.PDF_SERVICE_ACCOUNT || '').trim();
 const PDF_RUNTIME_OPTIONS = {
     memory: /** @type {'2GB'} */ ('2GB'),
     timeoutSeconds: 60,
-    maxInstances: 5
+    maxInstances: 5,
+    ...(/^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(pdfServiceAccount)
+        ? { serviceAccount: pdfServiceAccount }
+        : {})
 };
 
 // ════════════════════════════════════════════════════════════════
@@ -441,6 +449,7 @@ exports.generatePDF = functions.runWith(PDF_RUNTIME_OPTIONS).https.onRequest((re
                 <html lang="ro">
                 <head>
                     <meta charset="UTF-8">
+                    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
                     <style>
                         ${CV_BASE_STYLES}
                         :root {
@@ -475,19 +484,13 @@ exports.generatePDF = functions.runWith(PDF_RUNTIME_OPTIONS).https.onRequest((re
                 </html>
             `;
 
-            // Lansare securizată Chromium (Puppeteer 24/25 + Sparticuz Chromium 143)
+            // Lansare securizată Chromium (Puppeteer 25 + Sparticuz Chromium 143)
+            // SEC-005: buildChromiumArgs() strips --disable-web-security, --disable-site-isolation-trials,
+            // --allow-running-insecure-content and the IsolateOrigins/site-per-process opt-outs from the defaults.
+            chromium.setGraphicsMode = false;
             browser = await puppeteer.launch({
                 args: puppeteer.defaultArgs({
-                    args: [
-                        ...chromium.args,
-                        '--no-sandbox',
-                        '--disable-setuid-sandbox',
-                        '--disable-dev-shm-usage',
-                        '--disable-gpu',
-                        '--no-first-run',
-                        '--no-zygote',
-                        '--disable-extensions'
-                    ],
+                    args: buildChromiumArgs(chromium.args),
                     headless: 'shell'
                 }),
                 defaultViewport: { width: 1280, height: 800, deviceScaleFactor: 1 },
@@ -500,11 +503,10 @@ exports.generatePDF = functions.runWith(PDF_RUNTIME_OPTIONS).https.onRequest((re
             // 1. Dezactivare completă interpretare JS (Elimină Server-Side XSS la zero)
             await page.setJavaScriptEnabled(false);
 
-            // 2. [CVB-SEC-001] Interceptare strictă: exclusiv 'about:' și 'data:image/' (Zero conexiuni de rețea -> 0% SSRF)
+            // 2. [CVB-SEC-001 / SEC-005] Interceptare strictă: exclusiv about:blank și data:image raster (zero rețea)
             await page.setRequestInterception(true);
             page.on('request', (interceptedReq) => {
-                const reqUrl = (interceptedReq.url() || '').toLowerCase();
-                if (reqUrl.startsWith('data:image/') || reqUrl.startsWith('about:')) {
+                if (isAllowedRenderRequest(interceptedReq.url() || '')) {
                     return interceptedReq.continue();
                 }
                 return interceptedReq.abort();
