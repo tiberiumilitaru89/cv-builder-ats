@@ -43,6 +43,11 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Review: dead letters pentru sesiuni Stripe legate+plătite care pică verificarea (Admin SDK only, TTL expireAt)
+    match /stripe_dead_letters/{sessionId} {
+      allow read, write: if false;
+    }
+
     // Blocare implicită pentru orice altă colecție nedeclarată
     match /{document=**} {
       allow read, write: if false;

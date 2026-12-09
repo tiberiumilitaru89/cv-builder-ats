@@ -17,7 +17,8 @@ const TTL_DAYS = Object.freeze({
     auditLog: 400,
     processedEvent: 90,
     checkoutSession: 30,
-    stripePayment: 400
+    stripePayment: 400,
+    deadLetter: 90
 });
 
 const RATE_LIMITS = Object.freeze({

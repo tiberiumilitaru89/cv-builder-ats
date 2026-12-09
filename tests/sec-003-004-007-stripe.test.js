@@ -602,3 +602,24 @@ test('reversal: dispute -> newer invoice.paid re-grants PRO (real payment)', asy
     assert.equal(db.read('users/eve').isPro, true);
     assert.equal(db.read('users/eve').status, 'active');
 });
+
+test('dead letter: bound+paid session failing verification writes stripe_dead_letters once (no PII), still 500', async () => {
+    const db = new FakeFirestore();
+    await seedBinding(db, 'cs_test_1', 'onetime');
+    const handler = makeWebhook(db, fakeStripe({ lineItems: { cs_test_1: [line('price_cheap', 300)] } }));
+    for (const id of ['evt_dl_1', 'evt_dl_2']) {
+        const res = mockRes();
+        await handler(signedReq(evt(id, 'checkout.session.completed', paidSession({ customer_details: { email: 'x@example.com' } }))), res);
+        assert.equal(res.statusCode, 500);
+        assert.equal(db.read(`processed_stripe_events/${id}`), undefined);
+    }
+    const dl = db.read('stripe_dead_letters/cs_test_1');
+    assert.ok(dl, 'dead letter written');
+    assert.equal(dl.sessionId, 'cs_test_1');
+    assert.equal(dl.reason, 'price_not_allowed');
+    assert.equal(dl.firstEventId, 'evt_dl_1', 'idempotent by session id (first failure kept)');
+    assert.ok(dl.expireAt instanceof Date, 'TTL');
+    assert.ok(!JSON.stringify(dl).includes('@'), 'no PII');
+    assert.equal(db.list('stripe_dead_letters').length, 1);
+    assert.equal(db.read('users/alice'), undefined);
+});

@@ -215,6 +215,24 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
             }, ctx.correlationId);
             return { outcome: 'fulfilled', plan: verdict.plan, uid: verdict.uid };
         });
+        if (result.retry && result.alert === 'STRIPE_CHECKOUT_VERIFICATION_FAILED') {
+            // Dead letter outside the (write-free) transaction; create() keeps it idempotent per session id.
+            // Session id + reason only (no PII). The handler still answers 500 so Stripe keeps retrying.
+            try {
+                await db.collection('stripe_dead_letters').doc(sessionId).create({
+                    sessionId,
+                    reason: String(result.reason),
+                    firstEventId: event.id,
+                    eventType: event.type,
+                    correlationId: ctx.correlationId,
+                    createdAt: FieldValue.serverTimestamp(),
+                    expireAt: ttlDate(now(), TTL_DAYS.deadLetter)
+                });
+                result.deadLetter = 'created';
+            } catch (_) {
+                result.deadLetter = 'exists_or_failed';
+            }
+        }
         return result;
     }
 

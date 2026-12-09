@@ -57,7 +57,7 @@ test('SEC-009: drafts rule removed (client does not use it) and internal collect
     const app = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');
     assert.ok(!/match\s+\/drafts\//.test(rules.replace(/\/\/.*$/gm, '')), 'no active drafts match block');
     assert.ok(!/drafts/.test(app), 'client never touches drafts');
-    for (const coll of ['checkout_sessions', 'stripe_payments', 'rate_limits', 'processed_stripe_events', 'audit_logs']) {
+    for (const coll of ['checkout_sessions', 'stripe_payments', 'rate_limits', 'processed_stripe_events', 'audit_logs', 'stripe_dead_letters']) {
         const re = new RegExp(`match /${coll}/\\{[^}]+\\} \\{\\s*allow read, write: if false;`);
         assert.match(rules, re, `${coll} must be admin-only`);
     }
