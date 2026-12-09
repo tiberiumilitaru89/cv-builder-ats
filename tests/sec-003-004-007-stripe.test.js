@@ -377,3 +377,56 @@ test('SEC-004: a failed transaction leaves no partial state and returns 500 (Str
     assert.equal(db.read('processed_stripe_events/evt_tx'), undefined);
     assert.equal(db.read('users/alice'), undefined);
 });
+
+// ── Event ordering (review item 2) ─────────────────────────────────
+function evtAt(id, type, object, created) {
+    return { id, type, created, data: { object } };
+}
+
+test('ordering: subscription.deleted then a late (older) invoice.paid keeps the user non-PRO', async () => {
+    const db = new FakeFirestore();
+    db.seed('users/u1', { isPro: true, status: 'active', stripeCustomerId: 'cus_u1', subscriptionId: 'sub_u1', subscriptionEventCreated: 1000 });
+    const handler = makeWebhook(db, fakeStripe());
+    let res = mockRes();
+    await handler(signedReq(evtAt('evt_o_del', 'customer.subscription.deleted', { id: 'sub_u1', customer: 'cus_u1' }, 2000)), res);
+    assert.equal(db.read('users/u1').status, 'cancelled');
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_o_paid_late', 'invoice.paid', { subscription: 'sub_u1', customer: 'cus_u1' }, 1500)), res);
+    assert.equal(res.body.outcome, 'skipped_stale');
+    assert.equal(db.read('users/u1').isPro, false);
+    // Even a same-second / newer invoice.paid cannot resurrect a deleted subscription (terminal state).
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_o_paid_new', 'invoice.paid', { subscription: 'sub_u1', customer: 'cus_u1' }, 2000)), res);
+    assert.equal(db.read('users/u1').isPro, false);
+    assert.equal(db.read('users/u1').subscriptionEventId, 'evt_o_del');
+});
+
+test('ordering: invoice.paid then a late (older) payment_failed keeps the user PRO', async () => {
+    const db = new FakeFirestore();
+    db.seed('users/u2', { isPro: false, status: 'past_due', stripeCustomerId: 'cus_u2', subscriptionId: 'sub_u2', subscriptionEventCreated: 100 });
+    const handler = makeWebhook(db, fakeStripe());
+    let res = mockRes();
+    await handler(signedReq(evtAt('evt_o2_paid', 'invoice.paid', { subscription: 'sub_u2', customer: 'cus_u2' }, 3000)), res);
+    assert.equal(db.read('users/u2').isPro, true);
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_o2_failed_late', 'invoice.payment_failed', { subscription: 'sub_u2', customer: 'cus_u2' }, 2500)), res);
+    assert.equal(res.body.outcome, 'skipped_stale');
+    assert.equal(db.read('users/u2').isPro, true);
+    assert.equal(db.read('users/u2').status, 'active');
+    assert.equal(db.read('users/u2').subscriptionEventCreated, 3000);
+});
+
+test('ordering: customer.subscription.updated maps status and respects ordering', async () => {
+    const db = new FakeFirestore();
+    db.seed('users/u3', { isPro: true, status: 'active', stripeCustomerId: 'cus_u3', subscriptionId: 'sub_u3', subscriptionEventCreated: 10 });
+    const handler = makeWebhook(db, fakeStripe());
+    let res = mockRes();
+    await handler(signedReq(evtAt('evt_u3_pd', 'customer.subscription.updated', { id: 'sub_u3', customer: 'cus_u3', status: 'past_due' }, 20)), res);
+    assert.equal(db.read('users/u3').isPro, false);
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_u3_old', 'customer.subscription.updated', { id: 'sub_u3', customer: 'cus_u3', status: 'active' }, 15)), res);
+    assert.equal(db.read('users/u3').isPro, false, 'older update ignored');
+    res = mockRes();
+    await handler(signedReq(evtAt('evt_u3_new', 'customer.subscription.updated', { id: 'sub_u3', customer: 'cus_u3', status: 'active' }, 30)), res);
+    assert.equal(db.read('users/u3').isPro, true);
+});

@@ -32,10 +32,35 @@ const SUPPORTED_STRIPE_EVENTS = new Set([
     'invoice.paid',
     'invoice.payment_failed',
     'customer.subscription.deleted',
+    'customer.subscription.updated',
     'charge.refunded',
     'charge.dispute.created'
 ]);
 const CHECKOUT_EVENTS = new Set(['checkout.session.completed', 'checkout.session.async_payment_succeeded']);
+
+/**
+ * Maps a Stripe Subscription status to the user-doc update (customer.subscription.updated).
+ * @param {unknown} status
+ * @returns {{ isPro: boolean, status: string } | null}
+ */
+function subscriptionStatusUpdate(status) {
+    switch (status) {
+        case 'active':
+        case 'trialing':
+            return { isPro: true, status: 'active' };
+        case 'past_due':
+        case 'unpaid':
+            return { isPro: false, status: 'past_due' };
+        case 'canceled':
+        case 'incomplete_expired':
+            return { isPro: false, status: 'cancelled' };
+        case 'incomplete':
+        case 'paused':
+            return { isPro: false, status: String(status) };
+        default:
+            return null;
+    }
+}
 
 // ════════════════════════════════════════════════════════════════
 // SEC-003 / SEC-004 / SEC-007: Stripe webhook processor (atomic + idempotent)
@@ -128,6 +153,8 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                     status: 'active',
                     stripeCustomerId,
                     subscriptionId: str(session.subscription),
+                    subscriptionEventCreated: Number(event.created) || 0,
+                    subscriptionEventId: event.id,
                     proActivatedAt: FieldValue.serverTimestamp()
                 }, { merge: true });
             } else {
@@ -170,6 +197,8 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
 
     /**
      * SEC-003: users are matched by subscriptionId (and customer, when both are known) — never by customer alone.
+     * Ordering: the user doc stores the `created` time + id of the last applied subscription event; strictly older
+     * events are skipped, and a cancelled subscription is terminal (only a new checkout sets a new subscriptionId).
      * @param {any} event @param {string} correlationId @param {{ subscriptionId: string | null, customerId: string | null }} ids
      * @param {Record<string, unknown>} update @param {string} action
      */
@@ -177,16 +206,23 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
         if (!ids.subscriptionId) return Promise.resolve({ outcome: 'ignored_no_subscription' });
         return runIdempotent(event, correlationId, async (tx) => {
             const snap = await tx.get(users().where('subscriptionId', '==', ids.subscriptionId).limit(5));
+            const eventCreated = Number(event.created) || 0;
             let matched = 0;
             let skippedCustomerMismatch = 0;
+            let skippedStale = 0;
             snap.forEach((doc) => {
                 const data = doc.data() || {};
                 if (ids.customerId && data.stripeCustomerId && data.stripeCustomerId !== ids.customerId) {
                     skippedCustomerMismatch += 1;
                     return;
                 }
+                const lastCreated = Number(data.subscriptionEventCreated) || 0;
+                if (eventCreated < lastCreated || data.status === 'cancelled') {
+                    skippedStale += 1;
+                    return;
+                }
                 matched += 1;
-                tx.set(doc.ref, update, { merge: true });
+                tx.set(doc.ref, { ...update, subscriptionEventCreated: eventCreated, subscriptionEventId: event.id }, { merge: true });
                 audit(tx, {
                     action,
                     userId: doc.id,
@@ -195,7 +231,7 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                     stripeEventId: event.id
                 }, correlationId);
             });
-            return { outcome: matched ? 'updated' : 'no_match', matched, skippedCustomerMismatch };
+            return { outcome: matched ? 'updated' : (skippedStale ? 'skipped_stale' : 'no_match'), matched, skippedCustomerMismatch, skippedStale };
         });
     }
 
@@ -281,6 +317,16 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                         subscriptionId: str(obj.id),
                         customerId: str(obj.customer)
                     }, { isPro: false, status: 'cancelled', subRevokedAt: FieldValue.serverTimestamp() }, 'SUBSCRIPTION_REVOKED');
+                case 'customer.subscription.updated': {
+                    const mapped = subscriptionStatusUpdate(obj.status);
+                    if (!mapped) return { outcome: 'ignored_status' };
+                    return updateBySubscription(event, ctx.correlationId, {
+                        subscriptionId: str(obj.id),
+                        customerId: str(obj.customer)
+                    }, mapped.isPro
+                        ? { ...mapped }
+                        : { ...mapped, subRevokedAt: FieldValue.serverTimestamp() }, mapped.isPro ? 'SUBSCRIPTION_UPDATED_ACTIVE' : 'SUBSCRIPTION_UPDATED_INACTIVE');
+                }
                 case 'charge.refunded':
                     if (obj.refunded !== true) return { outcome: 'ignored_partial_refund' };
                     return reverseCharge(event, ctx.correlationId, {
