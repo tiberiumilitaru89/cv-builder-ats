@@ -25,16 +25,19 @@ function mockRes() {
 const NOW_MS = 1_800_000_000_000;
 const NOW_S = Math.floor(NOW_MS / 1000);
 
-function setup({ authTime = NOW_S - 30, cancelError = null } = {}) {
+function setup({ authTime = NOW_S - 30, cancelError = null, user = null, subStatus = 'active', deleteCustomer = false } = {}) {
     const db = new FakeFirestore();
     const deletedUsers = [];
     const cancelled = [];
     const revokedChecks = [];
-    db.seed('users/alice', { isPro: true, status: 'active', subscriptionId: 'sub_alice', stripeCustomerId: 'cus_alice', exportCredits: 2 });
+    const expired = [];
+    const deletedCustomers = [];
+    db.seed('users/alice', user || { isPro: true, status: 'active', subscriptionId: 'sub_alice', stripeCustomerId: 'cus_alice', exportCredits: 2 });
     db.seed('users/alice/drafts/d1', { cvData: {} });
     db.seed('credit_ledger/l1', { uid: 'alice', delta: 1 });
     db.seed('credit_ledger/l2', { uid: 'bob', delta: 1 });
-    db.seed('checkout_sessions/cs_1', { uid: 'alice' });
+    db.seed('checkout_sessions/cs_1', { uid: 'alice', status: 'fulfilled' });
+    db.seed('checkout_sessions/cs_open', { uid: 'alice', status: 'created' });
     db.seed('stripe_payments/pi_1', { uid: 'alice' });
     db.seed('users/bob', { exportCredits: 1 });
     const handler = createDeleteAccountHandler({
@@ -52,13 +55,20 @@ function setup({ authTime = NOW_S - 30, cancelError = null } = {}) {
         rateLimiter: createRateLimiter({ db, now: () => NOW_MS }),
         getStripeClient: () => ({
             subscriptions: {
+                async retrieve(id) {
+                    if (cancelError && cancelError.code === 'resource_missing') throw cancelError;
+                    return { id, status: subStatus };
+                },
                 async cancel(id) {
                     if (cancelError) throw cancelError;
                     cancelled.push(id);
                     return {};
                 }
-            }
+            },
+            checkout: { sessions: { async expire(id) { expired.push(id); return {}; } } },
+            customers: { async del(id) { deletedCustomers.push(id); return { deleted: true }; } }
         }),
+        deleteStripeCustomer: () => deleteCustomer,
         FieldValue: FakeFieldValue,
         log: () => {},
         now: () => NOW_MS
@@ -68,7 +78,7 @@ function setup({ authTime = NOW_S - 30, cancelError = null } = {}) {
         body: {},
         headers: { origin: 'https://cvsmartats.web.app', 'x-firebase-appcheck': 'ac', authorization: 'Bearer tok-alice', ...extra }
     });
-    return { db, handler, req, deletedUsers, cancelled, revokedChecks };
+    return { db, handler, req, deletedUsers, cancelled, revokedChecks, expired, deletedCustomers };
 }
 
 test('SEC-006: isRecentAuth uses auth_time with a bounded window', () => {
@@ -79,12 +89,14 @@ test('SEC-006: isRecentAuth uses auth_time with a bounded window', () => {
 });
 
 test('SEC-006: deleteAccount removes all user data, cancels the subscription and deletes the Auth user', async () => {
-    const { db, handler, req, deletedUsers, cancelled, revokedChecks } = setup();
+    const { db, handler, req, deletedUsers, cancelled, revokedChecks, expired, deletedCustomers } = setup();
     const res = mockRes();
     await handler(req(), res);
     assert.equal(res.statusCode, 200);
     assert.deepEqual(res.body, { deleted: true });
     assert.deepEqual(cancelled, ['sub_alice']);
+    assert.deepEqual(expired, ['cs_open'], 'only open sessions are expired');
+    assert.deepEqual(deletedCustomers, [], 'Stripe customer kept by default');
     assert.deepEqual(deletedUsers, ['alice']);
     assert.ok(revokedChecks.every((v) => v === true), 'revoked tokens are checked');
     assert.equal(db.read('users/alice'), undefined);
@@ -137,4 +149,33 @@ test('SEC-006: client calls the server-side deletion endpoint after re-authentic
     assert.ok(app.includes('reauthenticateWithPopup'));
     assert.ok(html.includes('id="deleteAccountBtn"'));
     assert.ok(fb.hosting.rewrites.some((r) => r.source === '/api/delete-account' && r.function === 'deleteAccount'));
+});
+
+test('SEC-006: subscription cancelled based on Stripe status even when the local doc says inactive', async () => {
+    let ctx = setup({ user: { isPro: false, status: 'cancelled', subscriptionId: 'sub_alice', stripeCustomerId: 'cus_alice' }, subStatus: 'active' });
+    let res = mockRes();
+    await ctx.handler(ctx.req(), res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(ctx.cancelled, ['sub_alice'], 'stale local state must not skip the cancel');
+
+    ctx = setup({ subStatus: 'canceled' });
+    res = mockRes();
+    await ctx.handler(ctx.req(), res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(ctx.cancelled, [], 'already terminal subscription is not cancelled again');
+
+    ctx = setup({ subStatus: 'incomplete_expired' });
+    res = mockRes();
+    await ctx.handler(ctx.req(), res);
+    assert.deepEqual(ctx.cancelled, []);
+});
+
+test('SEC-006: Stripe customer deletion is opt-in (STRIPE_DELETE_CUSTOMER_ON_ACCOUNT_DELETE)', async () => {
+    const ctx = setup({ deleteCustomer: true });
+    const res = mockRes();
+    await ctx.handler(ctx.req(), res);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(ctx.deletedCustomers, ['cus_alice']);
+    const src = fs.readFileSync(path.join(ROOT, 'functions', 'index.js'), 'utf8');
+    assert.ok(src.includes('STRIPE_DELETE_CUSTOMER_ON_ACCOUNT_DELETE'));
 });

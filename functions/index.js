@@ -190,6 +190,8 @@ const sharedDeps = {
     getCatalog: () => getStripeCatalog(process.env),
     getBaseUrl: () => resolveAppBaseUrl(process.env),
     FieldValue,
+    // SEC-006: Stripe Customer PII retention on account deletion — default keep (accounting); opt-in delete.
+    deleteStripeCustomer: () => (process.env.STRIPE_DELETE_CUSTOMER_ON_ACCOUNT_DELETE || '').trim().toLowerCase() === 'true',
     log: logStructured
 };
 
