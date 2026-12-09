@@ -31,8 +31,9 @@ const {
     resolveAppBaseUrl,
     handleHealthz
 } = require('./security-core');
-const { createRateLimiter, authorizePdfRequest } = require('./guards');
+const { TTL_DAYS, ttlDate, createRateLimiter, authorizePdfRequest } = require('./guards');
 const { createStripeWebhookProcessor, createStripeWebhookHandler, createCheckoutSessionHandler } = require('./stripe-billing');
+const { createDeleteAccountHandler } = require('./account');
 
 if (!getApps().length) {
     initializeApp();
@@ -178,7 +179,9 @@ const sharedDeps = {
     db,
     auth: {
         /** @param {string} t @param {boolean} [c] */
-        verifyIdToken: (t, c) => getAuth().verifyIdToken(t, c)
+        verifyIdToken: (t, c) => getAuth().verifyIdToken(t, c),
+        /** @param {string} uid */
+        deleteUser: (uid) => getAuth().deleteUser(uid)
     },
     appCheck: lazyAppCheck,
     appCheckEnforced,
@@ -217,6 +220,11 @@ exports.stripeWebhook = functions.runWith({ maxInstances: 10 }).https.onRequest(
 // 1b. CHECKOUT SESSION (SEC-004: server-side session -> uid binding)
 // ════════════════════════════════════════════════════════════════
 exports.createCheckoutSession = functions.runWith({ maxInstances: 5 }).https.onRequest(createCheckoutSessionHandler(sharedDeps));
+
+// ════════════════════════════════════════════════════════════════
+// 1c. ACCOUNT DELETION (SEC-006: Admin SDK, recent re-auth required)
+// ════════════════════════════════════════════════════════════════
+exports.deleteAccount = functions.runWith({ maxInstances: 3 }).https.onRequest(createDeleteAccountHandler(sharedDeps));
 
 // ════════════════════════════════════════════════════════════════
 // 2. GENERARE PDF ULTRA-SECURIZATĂ (Puppeteer Chromium Hardening)
@@ -328,7 +336,8 @@ exports.generatePDF = functions.runWith(PDF_RUNTIME_OPTIONS).https.onRequest((re
                             userId: decodedUid,
                             balanceAfter: newBalance,
                             correlationId,
-                            timestamp: FieldValue.serverTimestamp()
+                            timestamp: FieldValue.serverTimestamp(),
+                            expireAt: ttlDate(Date.now(), TTL_DAYS.auditLog)
                         });
                     }
                 });
@@ -556,7 +565,8 @@ exports.generatePDF = functions.runWith(PDF_RUNTIME_OPTIONS).https.onRequest((re
                             userId: deductedUid,
                             balanceAfter: refundedBalance,
                             correlationId,
-                            timestamp: FieldValue.serverTimestamp()
+                            timestamp: FieldValue.serverTimestamp(),
+                            expireAt: ttlDate(Date.now(), TTL_DAYS.auditLog)
                         });
                     });
                     logStructured('info', 'Refunded 1 export credit after Puppeteer failure', correlationId, { userId: deductedUid });

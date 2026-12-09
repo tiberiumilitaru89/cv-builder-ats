@@ -743,6 +743,20 @@ function isAppCheckEnforced(env) {
 }
 
 /**
+ * SEC-006: Re-authentication recency check based on the ID token `auth_time` claim.
+ * @param {any} decodedToken
+ * @param {number} maxAgeSeconds
+ * @param {number} [nowSeconds]
+ * @returns {boolean}
+ */
+function isRecentAuth(decodedToken, maxAgeSeconds, nowSeconds = Math.floor(Date.now() / 1000)) {
+    const authTime = decodedToken ? Number(decodedToken.auth_time) : NaN;
+    if (!Number.isFinite(authTime) || authTime <= 0) return false;
+    if (authTime > nowSeconds + 60) return false; // clock skew guard
+    return nowSeconds - authTime <= maxAgeSeconds;
+}
+
+/**
  * Resolves the public base URL used for Stripe success/cancel redirects. Must be an allow-listed https origin.
  * @param {Record<string, string | undefined>} env
  * @returns {string}
@@ -809,6 +823,7 @@ module.exports = {
     verifyCheckoutAgainstBinding,
     extractInvoiceSubscriptionId,
     isAppCheckEnforced,
+    isRecentAuth,
     resolveAppBaseUrl,
     handleHealthz
 };

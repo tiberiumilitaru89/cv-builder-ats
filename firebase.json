@@ -47,6 +47,10 @@
         "function": "createCheckoutSession"
       },
       {
+        "source": "/api/delete-account",
+        "function": "deleteAccount"
+      },
+      {
         "source": "**",
         "destination": "/index.html"
       }

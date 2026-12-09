@@ -126,6 +126,10 @@
                     privacyBody2: 'La autentificarea opțională cu Google, prelucrăm Nume, Email și UID în Firebase exclusiv pentru gestionarea contului și facturării Stripe. Poți exporta oricând JSON sau șterge toate datele locale imediat.',
                     gdprEraseLocalBtn: 'Șterge datele locale',
                     toastLocalErased: 'Toate datele locale au fost șterse din browser.',
+                    deleteAccountBtn: 'Șterge contul definitiv',
+                    deleteAccountConfirm: 'Ștergi definitiv contul, creditele rămase și datele din cloud? Abonamentul activ va fi anulat. Acțiunea este ireversibilă.',
+                    toastAccountDeleted: 'Contul și datele din cloud au fost șterse.',
+                    toastAccountDeleteFailed: 'Ștergerea contului a eșuat. Încearcă din nou.',
                     toastLoginRequired: 'Autentifică-te pentru a accesa PRO pe orice dispozitiv! 🔐',
                     toastLoggedIn: 'Autentificat cu succes! ✅',
                     toastLoggedOut: 'Delogat cu succes.',
@@ -261,6 +265,10 @@
                     privacyBody2: 'If you optionally sign in with Google, we process Name, Email and UID in Firebase strictly for account and Stripe billing management. You can export JSON or erase all local data anytime.',
                     gdprEraseLocalBtn: 'Erase local data',
                     toastLocalErased: 'All local CV data has been erased from this browser.',
+                    deleteAccountBtn: 'Delete account permanently',
+                    deleteAccountConfirm: 'Permanently delete your account, remaining credits and cloud data? Any active subscription will be cancelled. This cannot be undone.',
+                    toastAccountDeleted: 'Your account and cloud data have been deleted.',
+                    toastAccountDeleteFailed: 'Account deletion failed. Please try again.',
                     toastLoginRequired: 'Sign in to access PRO on any device! 🔐',
                     toastLoggedIn: 'Signed in successfully! ✅',
                     toastLoggedOut: 'Signed out.',
@@ -651,6 +659,11 @@
                     var loginBtn = $('loginOpenBtn'), logoutBtn = $('logoutBtn'), manageBtn = $('manageSubBtn');
                     var avatar = $('authAvatar'), emailSpan = $('authEmailSpan'), proChip = $('authProChip');
 
+                    var delBtn = $('deleteAccountBtn');
+                    if (delBtn) {
+                        if (user) delBtn.classList.remove('hidden');
+                        else delBtn.classList.add('hidden');
+                    }
                     if (user) {
                         if (loggedOut) loggedOut.classList.add('hidden');
                         if (loggedIn) loggedIn.classList.remove('hidden');
@@ -725,6 +738,41 @@
                         self.updateAuthUI();
                         self.toast(t('toastLoggedOut'), 'info');
                     });
+                },
+
+                // SEC-006: ștergere cont pe server (Admin SDK) după reautentificare recentă
+                deleteAccount: async function() {
+                    var self = this;
+                    if (!firebaseReady || !self.currentUser) return;
+                    if (!window.confirm(t('deleteAccountConfirm'))) return;
+                    var btn = $('deleteAccountBtn');
+                    if (btn) btn.disabled = true;
+                    try {
+                        await self.currentUser.reauthenticateWithPopup(new firebase.auth.GoogleAuthProvider());
+                        var headers = await buildApiHeaders(self.currentUser, true);
+                        var resp = await fetch('/api/delete-account', {
+                            method: 'POST',
+                            signal: AbortSignal.timeout(30000),
+                            headers: headers,
+                            body: '{}'
+                        });
+                        if (!resp.ok) {
+                            var detail = '';
+                            try { var p = await resp.json(); detail = p.detail || ''; } catch (_) {}
+                            self.toast(detail || t('toastAccountDeleteFailed'), 'error');
+                            return;
+                        }
+                        try { await fbAuth.signOut(); } catch (_) {}
+                        [LSK, LSAC, LSPROF, 'cvpro_pro', 'cvpro_gdpr'].forEach(function(k) { localStorage.removeItem(k); });
+                        sessionStorage.clear();
+                        self.toast(t('toastAccountDeleted'), 'success');
+                        setTimeout(function() { location.reload(); }, 900);
+                    } catch (e) {
+                        console.error('Delete account error:', e);
+                        self.toast(t('toastAccountDeleteFailed'), 'error');
+                    } finally {
+                        if (btn) btn.disabled = false;
+                    }
                 },
 
                 openManageSub: function() {
@@ -996,6 +1044,9 @@
                                 self.toast(t('toastLocalErased'), 'info');
                                 setTimeout(function() { location.reload(); }, 450);
                             });
+                        }
+                        if ($('deleteAccountBtn')) {
+                            $('deleteAccountBtn').addEventListener('click', function() { self.deleteAccount(); });
                         }
                         prv.addEventListener('click', function(e) { if (e.target === prv) closeModal(prv); });
                     }
