@@ -11,8 +11,10 @@
             // ══════════════════════════════════════════════════
             var FIREBASE_CONFIG = {
                 apiKey:            'INLOCUIESTE_API_KEY',
-                authDomain:        'INLOCUIESTE.firebaseapp.com',
-                projectId:         'INLOCUIESTE_PROJECT_ID',
+                // authDomain/projectId derivate din .firebaserc (proiect "cvsmartats"); trebuie să coincidă cu
+                // frame-src din firebase.json (CSP) — confirmă în Firebase Console > Project settings.
+                authDomain:        'cvsmartats.firebaseapp.com',
+                projectId:         'cvsmartats',
                 storageBucket:     'INLOCUIESTE.appspot.com',
                 messagingSenderId: 'INLOCUIESTE_SENDER_ID',
                 appId:             'INLOCUIESTE_APP_ID'

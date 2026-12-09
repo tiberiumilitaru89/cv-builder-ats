@@ -29,8 +29,8 @@ const ALLOWED_CV_SECTIONS = [
 const ALLOWED_ORIGINS = new Set([
     'https://cvsmartats.web.app',
     'https://cvsmartats.firebaseapp.com',
-    'https://cv-builder-ats-2026.web.app',
-    'https://cv-builder-ats-2026.firebaseapp.com',
+    // Hosting project = "cvsmartats" (.firebaserc). The former cv-builder-ats-2026 origins were dropped;
+    // re-add them only if that second Hosting site is really live.
     'http://localhost:5000',
     'http://127.0.0.1:5000'
 ]);

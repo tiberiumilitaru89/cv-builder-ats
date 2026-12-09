@@ -204,7 +204,7 @@ test('10. [CVB-CONF-001] Hardening Firebase Hosting, Firestore Rules si CSP', ()
     assert.equal(headerMap.get('Cross-Origin-Opener-Policy'), 'same-origin-allow-popups');
     const csp = headerMap.get('Content-Security-Policy') || '';
     assert.ok(!csp.includes('cdnjs.cloudflare.com'));
-    assert.ok(csp.includes("form-action 'self' https://checkout.stripe.com https://buy.stripe.com"));
+    assert.ok(csp.includes("form-action 'self' https://checkout.stripe.com;"));
 
     const rules = fs.readFileSync(path.join(ROOT_DIR, 'firestore.rules'), 'utf8');
     assert.ok(rules.includes('match /processed_stripe_events/{eventId}'));
