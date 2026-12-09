@@ -78,9 +78,9 @@ test('SEC-005: renderer network allowlist only permits about:blank and raster da
 test('SEC-005: photo validation decodes fully, checks real dimensions and re-serializes canonically', () => {
     const okPng = uri('png', png(400, 400));
     assert.equal(sanitizePhotoUrl(okPng), okPng);
-    assert.deepEqual(inspectRasterImage(png(10, 20)), { type: 'png', width: 10, height: 20 });
+    assert.deepEqual(inspectRasterImage(png(10, 20)), { type: 'png', width: 10, height: 20, animated: false });
     assert.deepEqual(inspectRasterImage(jpeg(640, 480)), { type: 'jpeg', width: 640, height: 480 });
-    assert.deepEqual(inspectRasterImage(webpVp8x(300, 200)), { type: 'webp', width: 300, height: 200 });
+    assert.deepEqual(inspectRasterImage(webpVp8x(300, 200)), { type: 'webp', width: 300, height: 200, animated: false });
 
     assert.equal(sanitizePhotoUrl(uri('png', png(MAX_PHOTO_DIMENSION + 1, 10))), '', 'oversized width (pixel bomb) rejected');
     assert.equal(sanitizePhotoUrl(uri('png', png(0, 10))), '', 'zero dimension rejected');
@@ -102,4 +102,45 @@ test('SEC-005: PDF function can run under a dedicated service account (optional,
     assert.equal(run({ PDF_SERVICE_ACCOUNT: '' }), 'null');
     assert.equal(run({ PDF_SERVICE_ACCOUNT: 'pdf-renderer@cvsmartats.iam.gserviceaccount.com' }), '"pdf-renderer@cvsmartats.iam.gserviceaccount.com"');
     assert.equal(run({ PDF_SERVICE_ACCOUNT: 'not an email' }), 'null', 'malformed value ignored');
+});
+
+// Review item 6: animated images (unbounded frame count) are rejected.
+function pngChunk(type, data = Buffer.alloc(0)) {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(data.length, 0);
+    head.write(type, 4, 'latin1');
+    return Buffer.concat([head, data, Buffer.alloc(4)]);
+}
+function apng(width, height) {
+    const actl = Buffer.alloc(8); actl.writeUInt32BE(100000, 0); // num_frames
+    return Buffer.concat([png(width, height), pngChunk('acTL', actl), pngChunk('IDAT', Buffer.alloc(4)), pngChunk('IEND')]);
+}
+function riffChunk(type, data) {
+    const head = Buffer.alloc(8);
+    head.write(type, 0, 'latin1');
+    head.writeUInt32LE(data.length, 4);
+    return Buffer.concat([head, data, data.length & 1 ? Buffer.alloc(1) : Buffer.alloc(0)]);
+}
+function webpAnimated(width, height, { flag = true } = {}) {
+    const vp8x = Buffer.alloc(10);
+    if (flag) vp8x[0] = 0x02;
+    vp8x.writeUIntLE(width - 1, 4, 3); vp8x.writeUIntLE(height - 1, 7, 3);
+    const body = Buffer.concat([Buffer.from('WEBP'), riffChunk('VP8X', vp8x), riffChunk('ANIM', Buffer.alloc(6)), riffChunk('ANMF', Buffer.alloc(16))]);
+    const head = Buffer.alloc(8); head.write('RIFF', 0); head.writeUInt32LE(body.length, 4);
+    return Buffer.concat([head, body]);
+}
+
+test('SEC-005: animated PNG (acTL) and animated WebP (VP8X flag or ANIM/ANMF chunks) are rejected', () => {
+    assert.equal(inspectRasterImage(apng(10, 10)).animated, true);
+    assert.equal(sanitizePhotoUrl(uri('png', apng(10, 10))), '');
+    const still = Buffer.concat([png(10, 10), pngChunk('IDAT', Buffer.alloc(4)), pngChunk('IEND')]);
+    assert.notEqual(sanitizePhotoUrl(uri('png', still)), '', 'static multi-chunk PNG still accepted');
+
+    assert.equal(inspectRasterImage(webpAnimated(50, 50)).animated, true);
+    assert.equal(sanitizePhotoUrl(uri('webp', webpAnimated(50, 50))), '');
+    assert.equal(sanitizePhotoUrl(uri('webp', webpAnimated(50, 50, { flag: false }))), '', 'ANMF chunk without the flag');
+
+    // Malformed chunk table (length past the end) -> rejected.
+    const broken = Buffer.concat([png(10, 10), Buffer.from([0x7F, 0xFF, 0xFF, 0xFF]), Buffer.from('IDAT'), Buffer.alloc(8)]);
+    assert.equal(sanitizePhotoUrl(uri('png', broken)), '');
 });

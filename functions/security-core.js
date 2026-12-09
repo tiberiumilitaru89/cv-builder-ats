@@ -277,10 +277,12 @@ function hasValidMagicBytes(buffer, type) {
  */
 function inspectRasterImage(buf) {
     if (!Buffer.isBuffer(buf) || buf.length < 24) return null;
-    // PNG: 8-byte signature + IHDR as first chunk
+    // PNG: 8-byte signature + IHDR as first chunk; APNG = an acTL chunk before the first IDAT.
     if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))) {
         if (buf.subarray(12, 16).toString('ascii') !== 'IHDR') return null;
-        return { type: 'png', width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+        const animated = hasRiffOrPngChunk(buf, 'png', new Set(['acTL', 'fcTL', 'fdAT']));
+        if (animated === null) return null;
+        return { type: 'png', width: buf.readUInt32BE(16), height: buf.readUInt32BE(20), animated };
     }
     // JPEG: walk segments until a Start-Of-Frame marker
     if (buf[0] === 0xFF && buf[1] === 0xD8) {
@@ -304,9 +306,11 @@ function inspectRasterImage(buf) {
     // WebP: RIFF container
     if (buf.length >= 30 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
         const chunk = buf.subarray(12, 16).toString('ascii');
+        const animatedChunks = hasRiffOrPngChunk(buf, 'webp', new Set(['ANIM', 'ANMF']));
+        if (animatedChunks === null) return null;
         if (chunk === 'VP8 ') {
             if (buf[23] !== 0x9D || buf[24] !== 0x01 || buf[25] !== 0x2A) return null;
-            return { type: 'webp', width: buf.readUInt16LE(26) & 0x3FFF, height: buf.readUInt16LE(28) & 0x3FFF };
+            return { type: 'webp', width: buf.readUInt16LE(26) & 0x3FFF, height: buf.readUInt16LE(28) & 0x3FFF, animated: animatedChunks };
         }
         if (chunk === 'VP8L') {
             if (buf[20] !== 0x2F) return null;
@@ -314,14 +318,46 @@ function inspectRasterImage(buf) {
             return {
                 type: 'webp',
                 width: 1 + (((b1 & 0x3F) << 8) | b0),
-                height: 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+                height: 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6)),
+                animated: animatedChunks
             };
         }
         if (chunk === 'VP8X') {
-            return { type: 'webp', width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+            const animationFlag = (buf[20] & 0x02) !== 0;
+            return { type: 'webp', width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3), animated: animationFlag || animatedChunks };
         }
     }
     return null;
+}
+
+/**
+ * Walks PNG chunks (length/type/data/crc) or RIFF/WebP chunks (fourcc/size/data, even-padded) and reports
+ * whether any chunk type in `types` is present. Returns null on a malformed / truncated chunk table.
+ * Iteration is bounded by the (already size-capped) buffer and a hard chunk limit.
+ * @param {Buffer} buf @param {'png' | 'webp'} format @param {Set<string>} types
+ * @returns {boolean | null}
+ */
+function hasRiffOrPngChunk(buf, format, types) {
+    let i = format === 'png' ? 8 : 12;
+    for (let n = 0; n < 4096 && i < buf.length; n += 1) {
+        if (format === 'png') {
+            if (i + 12 > buf.length) return null;
+            const len = buf.readUInt32BE(i);
+            const type = buf.subarray(i + 4, i + 8).toString('latin1');
+            if (types.has(type)) return true;
+            if (type === 'IEND') return false;
+            if (len > buf.length - i - 12) return null;
+            i += 12 + len;
+        } else {
+            if (i + 8 > buf.length) return null;
+            const type = buf.subarray(i, i + 4).toString('latin1');
+            const len = buf.readUInt32LE(i + 4);
+            if (types.has(type)) return true;
+            if (len > buf.length - i - 8) return null;
+            i += 8 + len + (len & 1);
+        }
+    }
+    return i >= buf.length ? false : null;
 }
 
 const MAX_PHOTO_DECODED_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB decoded
@@ -355,6 +391,8 @@ function sanitizePhotoUrl(url) {
 
     const info = inspectRasterImage(buf);
     if (!info || info.type !== declared) return '';
+    if (info.animated) return ''; // animated WebP / APNG: unbounded frame count -> rejected
+
     if (
         !Number.isInteger(info.width) || !Number.isInteger(info.height) ||
         info.width < 1 || info.height < 1 ||
