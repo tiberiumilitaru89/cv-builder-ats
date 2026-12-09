@@ -207,7 +207,8 @@ test('10. [CVB-CONF-001] Hardening Firebase Hosting, Firestore Rules si CSP', ()
     const rules = fs.readFileSync(path.join(ROOT_DIR, 'firestore.rules'), 'utf8');
     assert.ok(rules.includes('match /processed_stripe_events/{eventId}'));
     assert.ok(rules.includes('match /audit_logs/{logId}'));
-    assert.ok(rules.includes('cvData is map'));
+    // Regula drafts a fost eliminată (nefolosită de client) — SEC-009
+    assert.ok(!rules.includes('cvData is map'), 'drafts rule should be removed');
 });
 
 test('11. [CVB-UI-001] Hardening Client SPA (DOMPurify local, zero fallback cvpro_pro, pret aliniat 3 EUR)', () => {

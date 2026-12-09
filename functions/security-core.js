@@ -122,10 +122,9 @@ function validateBrowserRequestOrigin(req) {
  */
 function extractClientIp(req) {
     const headers = (req && req.headers) || {};
-    const fastlyIp = typeof headers['fastly-client-ip'] === 'string' ? headers['fastly-client-ip'].trim() : '';
-    if (fastlyIp && /^[0-9a-fA-F:.]{3,45}$/.test(fastlyIp)) {
-        return fastlyIp;
-    }
+
+    // Nu se folosește Fastly-Client-IP — header injectabil de client
+    // Se folosește doar X-Forwarded-For (ultimul IP, adăugat de Firebase Hosting)
 
     const rawXff = typeof headers['x-forwarded-for'] === 'string' ? headers['x-forwarded-for'] : '';
     if (rawXff) {
