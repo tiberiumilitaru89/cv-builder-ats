@@ -33,6 +33,9 @@
             var STRIPE_BILLING_PORTAL = 'https://billing.stripe.com/p/login/7sY4gCc6e7kmgaDd3t3oA00';
             // Pasul 6: Înlocuiește URL-ul Cloud Function-ului tău (vezi rezultatul comenzii firebase deploy)
             var CLOUD_FUNCTION_URL = '/api/generate-pdf';
+            // SEC-001: Firebase App Check (reCAPTCHA v3) — cheia publică de site din Firebase Console > App Check.
+            // Backend-ul impune App Check implicit (APP_CHECK_ENFORCE); fără cheie, cererile către /api/* primesc 401.
+            var APP_CHECK_SITE_KEY = 'INLOCUIESTE_APP_CHECK_SITE_KEY';
             // ══════════════════════════════════════════════════
 
             // ══════════════════════════════════════════════════
@@ -40,6 +43,7 @@
             // ══════════════════════════════════════════════════
             var fbApp, fbAuth, fbDb;
             var firebaseReady = false;
+            var appCheckReady = false;
             try {
                 if (FIREBASE_CONFIG.apiKey !== 'INLOCUIESTE_API_KEY') {
                     fbApp  = firebase.initializeApp(FIREBASE_CONFIG);
@@ -48,8 +52,33 @@
                     firebaseReady = true;
                     // Persistenta autentificare pe browser (inclusiv inchidere tab)
                     fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+                    if (APP_CHECK_SITE_KEY && APP_CHECK_SITE_KEY.indexOf('INLOCUIESTE') !== 0 && firebase.appCheck) {
+                        firebase.appCheck().activate(new firebase.appCheck.ReCaptchaV3Provider(APP_CHECK_SITE_KEY), true);
+                        appCheckReady = true;
+                    }
                 }
             } catch(e) { console.warn('Firebase init error:', e); }
+
+            /**
+             * SEC-001: Headers for same-origin /api/* calls — App Check token (if configured) + Firebase ID token.
+             * @param {any} user
+             * @param {boolean} forceRefresh
+             * @returns {Promise<Record<string, string>>}
+             */
+            async function buildApiHeaders(user, forceRefresh) {
+                var headers = { 'Content-Type': 'application/json' };
+                if (appCheckReady) {
+                    try {
+                        var ac = await firebase.appCheck().getToken(false);
+                        if (ac && ac.token) headers['X-Firebase-AppCheck'] = ac.token;
+                    } catch (e) { console.warn('App Check token error:', e); }
+                }
+                if (firebaseReady && user) {
+                    var idToken = await user.getIdToken(forceRefresh);
+                    if (idToken) headers.Authorization = 'Bearer ' + idToken;
+                }
+                return headers;
+            }
             // ══════════════════════════════════════════════════
 
             // ══════════════════════════════════════════════════
@@ -1027,11 +1056,7 @@
 
                     try {
                         const doRequest = async (forceRefreshToken) => {
-                            const headers = { 'Content-Type': 'application/json' };
-                            if (typeof firebase !== 'undefined' && firebase.apps.length && self.currentUser) {
-                                const token = await self.currentUser.getIdToken(forceRefreshToken);
-                                if (token) headers.Authorization = 'Bearer ' + token;
-                            }
+                            const headers = await buildApiHeaders(self.currentUser, forceRefreshToken);
                             return fetch(CLOUD_FUNCTION_URL, {
                                 method: 'POST',
                                 signal: AbortSignal.timeout(45000),

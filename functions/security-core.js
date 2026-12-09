@@ -497,6 +497,19 @@ function evaluateStripeCheckoutSession(sessionObj, config = {}) {
 }
 
 /**
+ * SEC-001: App Check enforcement toggle. Default ON; only an explicit APP_CHECK_ENFORCE=false disables it,
+ * and when unset it is OFF only inside the local Functions emulator.
+ * @param {Record<string, string | undefined>} env
+ * @returns {boolean}
+ */
+function isAppCheckEnforced(env) {
+    const raw = typeof env.APP_CHECK_ENFORCE === 'string' ? env.APP_CHECK_ENFORCE.trim().toLowerCase() : '';
+    if (raw === 'false' || raw === '0' || raw === 'off') return false;
+    if (raw === 'true' || raw === '1' || raw === 'on') return true;
+    return env.FUNCTIONS_EMULATOR !== 'true';
+}
+
+/**
  * Readiness/health check handler compliant with Modulul 7.
  * @param {any} req
  * @param {any} res
@@ -540,5 +553,6 @@ module.exports = {
     validateAndSanitizeCvData,
     maskIdentifier,
     evaluateStripeCheckoutSession,
+    isAppCheckEnforced,
     handleHealthz
 };

@@ -3,6 +3,7 @@ const functions = require('firebase-functions/v1');
 const { getApps, initializeApp } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
+const { getAppCheck } = require('firebase-admin/app-check');
 const Stripe = require('stripe');
 const puppeteer = require('puppeteer-core');
 const chromium = require('@sparticuz/chromium');
@@ -23,8 +24,10 @@ const {
     validateAndSanitizeCvData,
     maskIdentifier,
     evaluateStripeCheckoutSession,
+    isAppCheckEnforced,
     handleHealthz
 } = require('./security-core');
+const { createRateLimiter, authorizePdfRequest } = require('./guards');
 
 if (!getApps().length) {
     initializeApp();
@@ -72,86 +75,6 @@ function logStructured(level, event, correlationId, details = {}) {
 }
 
 // ════════════════════════════════════════════════════════════════
-// RATE LIMITING SERVERLESS (Sliding Window in-memory + Upstash Redis)
-// ════════════════════════════════════════════════════════════════
-const rateLimitMap = new Map();
-const RATE_LIMIT_WINDOW_MS = 2 * 60 * 1000; // 2 minute
-const RATE_LIMIT_WINDOW_SECONDS = 120;
-const MAX_REQUESTS_PER_WINDOW = 6;
-
-function cleanupRateLimits() {
-    if (rateLimitMap.size > 500) {
-        const now = Date.now();
-        for (const [key, record] of rateLimitMap.entries()) {
-            if (now - record.startTime > RATE_LIMIT_WINDOW_MS) {
-                rateLimitMap.delete(key);
-            }
-        }
-    }
-}
-
-/**
- * @param {string} bucketHash
- * @returns {boolean}
- */
-function isRateLimited(bucketHash) {
-    cleanupRateLimits();
-
-    const now = Date.now();
-    const record = rateLimitMap.get(bucketHash);
-
-    if (!record || now - record.startTime > RATE_LIMIT_WINDOW_MS) {
-        rateLimitMap.set(bucketHash, { count: 1, startTime: now });
-        return false;
-    }
-
-    if (record.count >= MAX_REQUESTS_PER_WINDOW) {
-        return true;
-    }
-
-    record.count += 1;
-    return false;
-}
-
-/**
- * @param {string} rawKey
- * @returns {Promise<boolean>}
- */
-async function isRateLimitedAsync(rawKey) {
-    const bucketHash = hashRateLimitKey(rawKey);
-
-    const kvUrl = (process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '').trim();
-    const kvToken = (process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '').trim();
-
-    if (kvUrl && kvToken) {
-        try {
-            const redisKey = `cvbuilder:rl:${bucketHash}`;
-            const res = await fetch(`${kvUrl.replace(/\/$/, '')}/pipeline`, {
-                method: 'POST',
-                signal: AbortSignal.timeout(1500),
-                headers: {
-                    'Authorization': `Bearer ${kvToken}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify([
-                    ['INCR', redisKey],
-                    ['EXPIRE', redisKey, RATE_LIMIT_WINDOW_SECONDS, 'NX']
-                ])
-            });
-            if (res.ok) {
-                const data = await res.json();
-                const currentCount = Array.isArray(data) && data[0] ? Number(data[0].result) : 1;
-                return currentCount > MAX_REQUESTS_PER_WINDOW;
-            }
-        } catch (_) {
-            // Fallback in-memory dacă store-ul distribuit nu răspunde în 1.5s
-        }
-    }
-
-    return isRateLimited(bucketHash);
-}
-
-// ════════════════════════════════════════════════════════════════
 // [CVB-SEC-003] CORS MIDDLEWARE (Strict Whitelist + RFC 7807 Errors)
 // ════════════════════════════════════════════════════════════════
 const corsMiddleware = require('cors')({
@@ -162,7 +85,7 @@ const corsMiddleware = require('cors')({
         return callback(null, false);
     },
     methods: ['POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Correlation-ID']
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Correlation-ID', 'X-Firebase-AppCheck']
 });
 
 /**
@@ -229,14 +152,46 @@ function renderSafeDescriptionHtml(txt) {
 // ════════════════════════════════════════════════════════════════
 // 0. HEALTHCHECK ENDPOINT (/healthz & /readyz)
 // ════════════════════════════════════════════════════════════════
-const onRequest = functions.https.onRequest;
+exports.healthz = functions.runWith({ maxInstances: 2 }).https.onRequest(handleHealthz);
 
-exports.healthz = onRequest(handleHealthz);
+// ════════════════════════════════════════════════════════════════
+// SEC-001: Runtime guards shared by HTTP functions
+// ════════════════════════════════════════════════════════════════
+const rateLimiter = createRateLimiter({ db });
+const appCheckEnforced = () => isAppCheckEnforced(process.env);
+const allowAnonymousPdf = () => (process.env.PDF_ALLOW_ANONYMOUS || '').trim().toLowerCase() === 'true';
+/** @type {any} */
+let appCheckClient = null;
+const lazyAppCheck = {
+    /** @param {string} token */
+    verifyToken(token) {
+        if (!appCheckClient) appCheckClient = getAppCheck();
+        return appCheckClient.verifyToken(token);
+    }
+};
+const sharedDeps = {
+    db,
+    auth: {
+        /** @param {string} t @param {boolean} [c] */
+        verifyIdToken: (t, c) => getAuth().verifyIdToken(t, c)
+    },
+    appCheck: lazyAppCheck,
+    appCheckEnforced,
+    rateLimiter,
+    getStripeClient,
+    log: logStructured
+};
+
+const PDF_RUNTIME_OPTIONS = {
+    memory: /** @type {'2GB'} */ ('2GB'),
+    timeoutSeconds: 60,
+    maxInstances: 5
+};
 
 // ════════════════════════════════════════════════════════════════
 // 1. STRIPE WEBHOOK (Activare cont PRO, Revocare & Credite cu Ledger)
 // ════════════════════════════════════════════════════════════════
-exports.stripeWebhook = onRequest(async (req, res) => {
+exports.stripeWebhook = functions.runWith({ maxInstances: 10 }).https.onRequest(async (req, res) => {
     const correlationId = getCorrelationId(req, 'strp');
     if (typeof res.setHeader === 'function') {
         res.setHeader('Cache-Control', 'private, no-store, max-age=0');
@@ -476,7 +431,7 @@ exports.stripeWebhook = onRequest(async (req, res) => {
 // ════════════════════════════════════════════════════════════════
 // 2. GENERARE PDF ULTRA-SECURIZATĂ (Puppeteer Chromium Hardening)
 // ════════════════════════════════════════════════════════════════
-exports.generatePDF = functions.runWith({ memory: '2GB', timeoutSeconds: 60, maxInstances: 5 }).https.onRequest((req, res) => {
+exports.generatePDF = functions.runWith(PDF_RUNTIME_OPTIONS).https.onRequest((req, res) => {
     const correlationId = getCorrelationId(req, 'pdf');
     if (typeof res.setHeader === 'function') {
         res.setHeader('Cache-Control', 'private, no-store, max-age=0');
@@ -514,11 +469,18 @@ exports.generatePDF = functions.runWith({ memory: '2GB', timeoutSeconds: 60, max
             return sendProblem(res, 413, 'Payload Too Large', 'Payload-ul CV-ului depășește limita maximă admisă (512 KB).', '/generatePDF', correlationId);
         }
 
-        // Rate limiting distribuit hibrid cu extracție IP rezistentă la XFF spoofing
-        const clientIp = extractClientIp(req);
-        if (await isRateLimitedAsync(clientIp)) {
-            logStructured('warn', 'Rate limit exceeded on generatePDF', correlationId);
-            return sendProblem(res, 429, 'Too Many Requests', 'Prea multe solicitări de export PDF. Te rugăm să aștepți 2 minute.', '/generatePDF', correlationId);
+        // SEC-001: App Check + Firebase ID token (header only) + atomic per-uid Firestore rate limit, fail-closed.
+        // Fastly-Client-IP is never trusted; anonymous access (IP-bucketed) only when PDF_ALLOW_ANONYMOUS=true.
+        const gate = await authorizePdfRequest(req, {
+            auth: sharedDeps.auth,
+            appCheck: lazyAppCheck,
+            appCheckEnforced,
+            rateLimiter,
+            allowAnonymous: allowAnonymousPdf
+        });
+        if (!gate.ok) {
+            logStructured(gate.status >= 500 ? 'error' : 'warn', 'generatePDF request rejected by gate', correlationId, { reason: gate.reason });
+            return sendProblem(res, gate.status, gate.title, gate.detail, '/generatePDF', correlationId);
         }
 
         const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -527,34 +489,14 @@ exports.generatePDF = functions.runWith({ memory: '2GB', timeoutSeconds: 60, max
             return sendProblem(res, 400, 'Validation Error', 'Lipsește obiectul valid de date cvData.', '/generatePDF', correlationId);
         }
 
-        // Autentificare: preferăm header Authorization: Bearer <token>, cu fallback body.token; Fail-Closed dacă tokenul este invalid!
-        const authHeader = req.headers && typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-        const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
-        const rawToken = bearerMatch ? bearerMatch[1].trim() : (typeof body.token === 'string' ? body.token.trim() : '');
-
         let isPro = false;
         let browser = null;
         let deductedCredit = false;
         /** @type {string | null} */
         let deductedUid = null;
 
-        if (rawToken) {
-            let decodedUid = null;
-            try {
-                const decodedToken = await getAuth().verifyIdToken(rawToken);
-                decodedUid = decodedToken.uid;
-            } catch (_) {
-                logStructured('warn', 'Invalid or expired Firebase ID token on generatePDF', correlationId);
-                return sendProblem(
-                    res,
-                    401,
-                    'Invalid Authentication Token',
-                    'Sesiunea de autentificare a expirat. Reîncarcă sesiunea și încearcă din nou.',
-                    '/generatePDF',
-                    correlationId
-                );
-            }
-
+        if (gate.uid) {
+            const decodedUid = gate.uid;
             const userRef = db.collection('users').doc(decodedUid);
             try {
                 await db.runTransaction(async (transaction) => {
@@ -868,5 +810,6 @@ exports.__test__ = {
     maskIdentifier,
     ALLOWED_ORIGINS,
     sendProblem,
-    getStripeClient
+    getStripeClient,
+    PDF_RUNTIME_OPTIONS
 };
