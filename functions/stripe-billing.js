@@ -135,6 +135,10 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
             const bindingRef = db.collection('checkout_sessions').doc(sessionId);
             const bindingSnap = await tx.get(bindingRef);
             const binding = bindingSnap.exists ? bindingSnap.data() : null;
+            if (binding && binding.revoked === true) {
+                audit(tx, { action: 'CHECKOUT_SKIPPED_REVOKED', sessionId, stripeEventId: event.id }, ctx.correlationId);
+                return { outcome: 'revoked_before_fulfilment' };
+            }
             const verdict = pre.ok
                 ? verifyCheckoutAgainstBinding(session, lineItems, binding, catalog)
                 : { ok: false, reason: String(pre.reason) };
@@ -251,20 +255,41 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
     }
 
     /**
-     * SEC-007: Refund / dispute → revoke what the charge paid for.
-     * One-time purchases (mapped by payment_intent) lose the granted credit; subscription charges revoke PRO.
+     * SEC-007: Refund / dispute -> revoke exactly what the charge paid for, resolved from Stripe objects:
+     *   one-time  : payment_intent -> stripe_payments/{pi} (credits) or, before fulfilment, the checkout binding;
+     *   subscription: charge -> invoice_payment -> invoice -> subscriptionId -> users.where(subscriptionId).
+     * Never matches on stripeCustomerId alone. An unfulfilled binding is marked revoked so a later (retried)
+     * checkout event grants nothing.
      * @param {any} event @param {string} correlationId
-     * @param {{ paymentIntentId: string | null, customerId: string | null, reason: 'refunded' | 'disputed' }} info
+     * @param {{ paymentIntentId: string | null, subscriptionId: string | null, checkoutSessionId: string | null,
+     *   customerId: string | null, reason: 'refunded' | 'disputed' }} info
      */
     function reverseCharge(event, correlationId, info) {
         return runIdempotent(event, correlationId, async (tx) => {
+            // ── reads first (Firestore transactions require all reads before writes) ──
             const paymentRef = info.paymentIntentId ? db.collection('stripe_payments').doc(info.paymentIntentId) : null;
             const paymentSnap = paymentRef ? await tx.get(paymentRef) : null;
-            if (paymentRef && paymentSnap && paymentSnap.exists && (paymentSnap.data() || {}).kind === 'onetime') {
-                const payment = paymentSnap.data() || {};
+            const payment = paymentSnap && paymentSnap.exists ? paymentSnap.data() || {} : null;
+            const isOnetime = !!payment && payment.kind === 'onetime';
+            const userRef = isOnetime ? users().doc(String(payment.uid)) : null;
+            const userSnap = userRef ? await tx.get(userRef) : null;
+            const subSnap = !isOnetime && info.subscriptionId
+                ? await tx.get(users().where('subscriptionId', '==', info.subscriptionId).limit(5))
+                : null;
+            const bindingRef = info.checkoutSessionId ? db.collection('checkout_sessions').doc(info.checkoutSessionId) : null;
+            const bindingSnap = bindingRef ? await tx.get(bindingRef) : null;
+            const binding = bindingSnap && bindingSnap.exists ? bindingSnap.data() || {} : null;
+
+            // ── writes ──
+            let bindingRevoked = false;
+            if (bindingRef && binding && binding.status !== 'fulfilled' && binding.revoked !== true) {
+                tx.set(bindingRef, { revoked: true, revokedReason: info.reason, status: 'revoked', revokedAt: FieldValue.serverTimestamp() }, { merge: true });
+                audit(tx, { action: 'CHECKOUT_REVOKED_BEFORE_FULFILMENT', sessionId: info.checkoutSessionId, reason: info.reason, stripeEventId: event.id }, correlationId);
+                bindingRevoked = true;
+            }
+
+            if (isOnetime && payment && userRef && userSnap && paymentRef) {
                 if (payment.reversed === true) return { outcome: 'already_reversed' };
-                const userRef = users().doc(String(payment.uid));
-                const userSnap = await tx.get(userRef);
                 const current = normalizeCredits(userSnap.exists ? (userSnap.data() || {}).exportCredits : 0);
                 const removed = Math.min(current, normalizeCredits(payment.creditsGranted) || 1);
                 const next = current - removed;
@@ -287,22 +312,62 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                 }, correlationId);
                 return { outcome: 'credits_revoked', removed };
             }
-            if (!info.customerId) return { outcome: 'no_match' };
-            // stripeCustomerId is only stored for subscribers (SEC-003), so this branch only revokes PRO subscriptions.
-            const snap = await tx.get(users().where('stripeCustomerId', '==', info.customerId).limit(5));
+
             let matched = 0;
-            snap.forEach((doc) => {
-                matched += 1;
-                tx.set(doc.ref, { isPro: false, status: info.reason, subRevokedAt: FieldValue.serverTimestamp() }, { merge: true });
-                audit(tx, {
-                    action: info.reason === 'refunded' ? 'SUBSCRIPTION_REVOKED_REFUND' : 'SUBSCRIPTION_REVOKED_DISPUTE',
-                    userId: doc.id,
-                    stripeCustomerMasked: maskIdentifier(info.customerId),
-                    stripeEventId: event.id
-                }, correlationId);
-            });
-            return { outcome: matched ? 'subscription_revoked' : 'no_match', matched };
+            if (subSnap) {
+                const eventCreated = Number(event.created) || 0;
+                subSnap.forEach((doc) => {
+                    const data = doc.data() || {};
+                    if (info.customerId && data.stripeCustomerId && data.stripeCustomerId !== info.customerId) return;
+                    matched += 1;
+                    tx.set(doc.ref, {
+                        isPro: false,
+                        status: info.reason,
+                        subRevokedAt: FieldValue.serverTimestamp(),
+                        subscriptionEventCreated: Math.max(eventCreated, Number(data.subscriptionEventCreated) || 0),
+                        subscriptionEventId: event.id
+                    }, { merge: true });
+                    audit(tx, {
+                        action: info.reason === 'refunded' ? 'SUBSCRIPTION_REVOKED_REFUND' : 'SUBSCRIPTION_REVOKED_DISPUTE',
+                        userId: doc.id,
+                        stripeCustomerMasked: maskIdentifier(info.customerId),
+                        stripeEventId: event.id
+                    }, correlationId);
+                });
+            }
+            if (matched) return { outcome: 'subscription_revoked', matched, bindingRevoked };
+            if (bindingRevoked) return { outcome: 'binding_revoked' };
+            audit(tx, { action: 'REVERSAL_UNMATCHED', reason: info.reason, stripeEventId: event.id }, correlationId);
+            return { outcome: 'no_match' };
         });
+    }
+
+    /**
+     * Resolves what a charge paid for, from Stripe (outside the transaction; errors -> 5xx -> Stripe retries).
+     * @param {any} stripe @param {any} charge
+     */
+    async function resolveCharge(stripe, charge) {
+        const paymentIntentId = str(charge && charge.payment_intent);
+        const customerId = str(charge && charge.customer);
+        let invoiceId = str(charge && charge.invoice); // pre-basil API versions only
+        if (!invoiceId && paymentIntentId) {
+            const list = await stripe.invoicePayments.list({ payment: { type: 'payment_intent', payment_intent: paymentIntentId }, limit: 1 });
+            const first = list && Array.isArray(list.data) ? list.data[0] : null;
+            invoiceId = first ? str(typeof first.invoice === 'string' ? first.invoice : first.invoice && first.invoice.id) : null;
+        }
+        let subscriptionId = null;
+        if (invoiceId) {
+            const invoice = await stripe.invoices.retrieve(invoiceId);
+            subscriptionId = extractInvoiceSubscriptionId(invoice);
+        }
+        const query = subscriptionId ? { subscription: subscriptionId, limit: 1 } : (paymentIntentId ? { payment_intent: paymentIntentId, limit: 1 } : null);
+        let checkoutSessionId = null;
+        if (query) {
+            const sessions = await stripe.checkout.sessions.list(query);
+            const first = sessions && Array.isArray(sessions.data) ? sessions.data[0] : null;
+            checkoutSessionId = first ? str(first.id) : null;
+        }
+        return { paymentIntentId, customerId, subscriptionId, checkoutSessionId };
     }
 
     return {
@@ -342,23 +407,16 @@ function createStripeWebhookProcessor({ db, FieldValue, now = () => Date.now() }
                         ? { ...mapped }
                         : { ...mapped, subRevokedAt: FieldValue.serverTimestamp() }, mapped.isPro ? 'SUBSCRIPTION_UPDATED_ACTIVE' : 'SUBSCRIPTION_UPDATED_INACTIVE');
                 }
-                case 'charge.refunded':
+                case 'charge.refunded': {
                     if (obj.refunded !== true) return { outcome: 'ignored_partial_refund' };
-                    return reverseCharge(event, ctx.correlationId, {
-                        paymentIntentId: str(obj.payment_intent),
-                        customerId: str(obj.customer),
-                        reason: 'refunded'
-                    });
+                    const ids = await resolveCharge(ctx.stripe, obj);
+                    return reverseCharge(event, ctx.correlationId, { ...ids, reason: 'refunded' });
+                }
                 case 'charge.dispute.created': {
-                    let paymentIntentId = str(obj.payment_intent);
-                    let customerId = null;
                     const chargeId = typeof obj.charge === 'string' ? obj.charge : (obj.charge && obj.charge.id) || null;
-                    if (chargeId) {
-                        const charge = await ctx.stripe.charges.retrieve(chargeId);
-                        customerId = str(charge && charge.customer);
-                        paymentIntentId = paymentIntentId || str(charge && charge.payment_intent);
-                    }
-                    return reverseCharge(event, ctx.correlationId, { paymentIntentId, customerId, reason: 'disputed' });
+                    const charge = chargeId ? await ctx.stripe.charges.retrieve(chargeId) : { payment_intent: obj.payment_intent };
+                    const ids = await resolveCharge(ctx.stripe, { ...charge, payment_intent: (charge && charge.payment_intent) || obj.payment_intent });
+                    return reverseCharge(event, ctx.correlationId, { ...ids, reason: 'disputed' });
                 }
                 default:
                     return { outcome: 'ignored_type' };
@@ -526,8 +584,10 @@ function createCheckoutSessionHandler(deps) {
             deps.log('error', 'Unexpected Stripe checkout session shape', correlationId);
             return sendProblem(res, 502, 'Payment Provider Error', 'Răspuns invalid de la procesatorul de plăți.', PATH, correlationId);
         }
+        const bindingRef = deps.db.collection('checkout_sessions').doc(sessionId);
         try {
-            await deps.db.collection('checkout_sessions').doc(sessionId).set({
+            // create(): never overwrite an existing binding (would reset `fulfilled` / `revoked`).
+            await bindingRef.create({
                 uid: guard.uid,
                 plan: planKey,
                 priceId: plan.priceId,
@@ -540,8 +600,20 @@ function createCheckoutSessionHandler(deps) {
                 expireAt: ttlDate(now(), TTL_DAYS.checkoutSession)
             });
         } catch (_) {
-            deps.log('error', 'Failed to persist checkout session binding', correlationId);
-            return sendProblem(res, 503, 'Service Unavailable', 'Serviciu temporar indisponibil.', PATH, correlationId);
+            // Same Stripe idempotency key (same uid/plan/minute) returns the same session: reuse an identical,
+            // still-open binding; anything else (other uid, fulfilled, revoked, DB error) fails closed.
+            let reusable = false;
+            try {
+                const existing = await bindingRef.get();
+                const data = existing.exists ? existing.data() || {} : null;
+                reusable = !!data && data.uid === guard.uid && data.plan === planKey && data.status === 'created' && data.revoked !== true;
+            } catch (_) {
+                reusable = false;
+            }
+            if (!reusable) {
+                deps.log('error', 'Failed to persist checkout session binding', correlationId);
+                return sendProblem(res, 503, 'Service Unavailable', 'Serviciu temporar indisponibil.', PATH, correlationId);
+            }
         }
         return res.status(200).json({ url });
     };

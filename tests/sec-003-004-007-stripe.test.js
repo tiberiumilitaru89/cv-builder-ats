@@ -4,6 +4,8 @@
 // renewal / async payment / refund / dispute handling. Stripe & Firestore are mocked (no network).
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const Stripe = require('../functions/node_modules/stripe');
 
 const { FakeFirestore, FakeFieldValue } = require('./helpers/fake-firestore');
@@ -36,7 +38,7 @@ function mockRes() {
     });
 }
 
-function fakeStripe({ lineItems = {}, charges = {}, created = [] } = {}) {
+function fakeStripe({ lineItems = {}, charges = {}, created = [], invoicePayments = {}, invoices = {}, sessionsBy = {}, fixedSessionId = null } = {}) {
     let n = 0;
     return {
         webhooks: realStripe.webhooks,
@@ -45,7 +47,12 @@ function fakeStripe({ lineItems = {}, charges = {}, created = [] } = {}) {
                 async create(params, opts) {
                     n += 1;
                     created.push({ params, opts });
-                    return { id: `cs_test_${n}`, url: `https://checkout.stripe.com/c/pay/cs_test_${n}` };
+                    const id = fixedSessionId || `cs_test_${n}`;
+                    return { id, url: `https://checkout.stripe.com/c/pay/${id}` };
+                },
+                async list(q) {
+                    const key = q.subscription ? `sub:${q.subscription}` : `pi:${q.payment_intent}`;
+                    return { data: sessionsBy[key] ? [{ id: sessionsBy[key] }] : [] };
                 },
                 async listLineItems(id) {
                     return { data: lineItems[id] || [] };
@@ -53,6 +60,13 @@ function fakeStripe({ lineItems = {}, charges = {}, created = [] } = {}) {
             }
         },
         charges: { async retrieve(id) { return charges[id]; } },
+        invoicePayments: {
+            async list(q) {
+                const inv = q && q.payment && q.payment.type === 'payment_intent' ? invoicePayments[q.payment.payment_intent] : null;
+                return { data: inv ? [{ invoice: inv }] : [] };
+            }
+        },
+        invoices: { async retrieve(id) { return invoices[id]; } },
         subscriptions: { async cancel() { return {}; } }
     };
 }
@@ -353,7 +367,11 @@ test('SEC-007: refunds and disputes revoke what was paid for, idempotently', asy
     db.seed('users/alice', { exportCredits: 2 });
     db.seed('stripe_payments/pi_one', { uid: 'alice', kind: 'onetime', creditsGranted: 1, reversed: false });
     db.seed('users/sam', { isPro: true, status: 'active', stripeCustomerId: 'cus_sam', subscriptionId: 'sub_sam' });
-    const stripe = fakeStripe({ charges: { ch_sub: { customer: 'cus_sam', payment_intent: 'pi_sub' }, ch_one: { customer: null, payment_intent: 'pi_one' } } });
+    const stripe = fakeStripe({
+        charges: { ch_sub: { customer: 'cus_sam', payment_intent: 'pi_sub' }, ch_one: { customer: null, payment_intent: 'pi_one' } },
+        invoicePayments: { pi_sub: 'in_sub' },
+        invoices: { in_sub: { id: 'in_sub', parent: { subscription_details: { subscription: 'sub_sam' } } } }
+    });
     const handler = makeWebhook(db, stripe);
 
     let res = mockRes();
@@ -445,3 +463,85 @@ test('ordering: customer.subscription.updated maps status and respects ordering'
     assert.equal(db.read('users/u3').isPro, true);
 });
 
+
+// ── Refund / dispute resolution (review items 5, 6) ────────────────
+test('SEC-007: refund resolves charge -> invoice -> subscription; never revokes on stripeCustomerId alone', async () => {
+    const db = new FakeFirestore();
+    // Two users share a Stripe customer (legacy data); only the one owning the refunded subscription is revoked.
+    db.seed('users/old', { isPro: true, status: 'active', stripeCustomerId: 'cus_shared', subscriptionId: 'sub_old' });
+    db.seed('users/new', { isPro: true, status: 'active', stripeCustomerId: 'cus_shared', subscriptionId: 'sub_new' });
+    const stripe = fakeStripe({
+        invoicePayments: { pi_old: 'in_old' },
+        invoices: { in_old: { id: 'in_old', parent: { subscription_details: { subscription: 'sub_old' } } } }
+    });
+    const handler = makeWebhook(db, stripe);
+    let res = mockRes();
+    await handler(signedReq(evt('evt_r_sub', 'charge.refunded', { refunded: true, payment_intent: 'pi_old', customer: 'cus_shared' })), res);
+    assert.equal(res.body.outcome, 'subscription_revoked');
+    assert.equal(db.read('users/old').isPro, false);
+    assert.equal(db.read('users/new').isPro, true, 'customer-only matching would have revoked this user');
+
+    // Unresolvable charge (no stripe_payments, no invoice, no session) for a known customer -> no_match, nobody revoked.
+    res = mockRes();
+    await handler(signedReq(evt('evt_r_unknown', 'charge.refunded', { refunded: true, payment_intent: 'pi_unknown', customer: 'cus_shared' })), res);
+    assert.equal(res.body.outcome, 'no_match');
+    assert.equal(db.read('users/new').isPro, true);
+    assert.ok(db.list('audit_logs').some((a) => a.action === 'REVERSAL_UNMATCHED'));
+});
+
+test('SEC-007: refund before fulfilment marks the binding revoked; the late checkout event grants nothing', async () => {
+    const db = new FakeFirestore();
+    await seedBinding(db, 'cs_test_1', 'onetime');
+    const stripe = fakeStripe({ lineItems: { cs_test_1: [line('price_onetime456', 300)] }, sessionsBy: { 'pi:pi_1': 'cs_test_1' } });
+    const handler = makeWebhook(db, stripe);
+    let res = mockRes();
+    await handler(signedReq(evt('evt_early_refund', 'charge.refunded', { refunded: true, payment_intent: 'pi_1', customer: null })), res);
+    assert.equal(res.body.outcome, 'binding_revoked');
+    assert.equal(db.read('checkout_sessions/cs_test_1').revoked, true);
+    res = mockRes();
+    await handler(signedReq(evt('evt_late_checkout', 'checkout.session.completed', paidSession())), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.outcome, 'revoked_before_fulfilment');
+    assert.equal(db.read('users/alice'), undefined, 'no credits granted');
+    assert.equal(db.read('stripe_payments/pi_1'), undefined);
+});
+
+test('SEC-004: binding is written with create(); an existing binding is never overwritten', async () => {
+    const db = new FakeFirestore();
+    db.seed('checkout_sessions/cs_fixed', { uid: 'alice', plan: 'onetime', status: 'fulfilled' });
+    const stripe = fakeStripe({ fixedSessionId: 'cs_fixed' });
+    const handler = createCheckoutSessionHandler({
+        db,
+        auth: { async verifyIdToken() { return { uid: 'alice' }; } },
+        appCheck: { async verifyToken() { return {}; } },
+        appCheckEnforced: () => true,
+        rateLimiter: createRateLimiter({ db }),
+        getStripeClient: () => stripe,
+        getCatalog: () => catalog,
+        getBaseUrl: () => 'https://cvsmartats.web.app',
+        FieldValue: FakeFieldValue,
+        log: () => {}
+    });
+    const req = () => ({
+        method: 'POST',
+        body: { plan: 'onetime' },
+        headers: { origin: 'https://cvsmartats.web.app', 'x-firebase-appcheck': 'ac', authorization: 'Bearer tok' }
+    });
+    let res = mockRes();
+    await handler(req(), res);
+    assert.equal(res.statusCode, 503, 'fulfilled binding cannot be re-opened');
+    assert.equal(db.read('checkout_sessions/cs_fixed').status, 'fulfilled');
+    // Same idempotent session for an identical, still-open binding of the same uid is reused.
+    db.seed('checkout_sessions/cs_fixed', { uid: 'alice', plan: 'onetime', status: 'created' });
+    res = mockRes();
+    await handler(req(), res);
+    assert.equal(res.statusCode, 200);
+    // ... but never for another user's binding.
+    db.seed('checkout_sessions/cs_fixed', { uid: 'mallory', plan: 'onetime', status: 'created' });
+    res = mockRes();
+    await handler(req(), res);
+    assert.equal(res.statusCode, 503);
+    assert.equal(db.read('checkout_sessions/cs_fixed').uid, 'mallory');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'functions', 'stripe-billing.js'), 'utf8');
+    assert.ok(/bindingRef\.create\(/.test(src));
+});
