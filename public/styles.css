@@ -2245,3 +2245,85 @@
         .ats-bar--err {
             background: var(--err) !important;
         }
+
+
+        /* Canonical Developer Signature (hidden on CV print/PDF export) */
+        .app-dev-footer {
+            display: flex;
+            justify-content: center;
+            padding: 18px 12px 24px;
+            margin-top: 8px;
+        }
+
+        .dev-sig-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 12px;
+            padding: 8px 16px 8px 8px;
+            border-radius: 16px;
+            border: 1px solid rgba(148, 163, 184, 0.35);
+            background: rgba(15, 23, 42, 0.92);
+            color: #f8fafc;
+            text-decoration: none;
+            transition: border-color 0.2s ease, background-color 0.2s ease;
+            max-width: 100%;
+        }
+
+        .dev-sig-link:hover,
+        .dev-sig-link:focus-visible {
+            border-color: #f59e0b;
+            background: #0f172a;
+            outline: none;
+        }
+
+        .dev-sig-qr {
+            flex-shrink: 0;
+            padding: 4px;
+            border-radius: 10px;
+            background: #ffffff;
+            display: inline-flex;
+        }
+
+        .dev-sig-qr img {
+            display: block;
+            width: 56px;
+            height: 56px;
+            border-radius: 6px;
+            object-fit: contain;
+        }
+
+        .dev-sig-text {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            line-height: 1.25;
+            min-width: 0;
+        }
+
+        .dev-sig-eyebrow {
+            font-size: 10px;
+            font-weight: 600;
+            letter-spacing: 0.14em;
+            text-transform: uppercase;
+            color: #cbd5e1;
+        }
+
+        .dev-sig-name {
+            font-size: 13px;
+            font-weight: 700;
+            color: #ffffff;
+        }
+
+        .dev-sig-url {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 11px;
+            color: #fdba74;
+            text-decoration: underline;
+            text-underline-offset: 2px;
+        }
+
+        @media print {
+            .app-dev-footer {
+                display: none !important;
+            }
+        }
