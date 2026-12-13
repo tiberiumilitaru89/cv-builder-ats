@@ -47,20 +47,25 @@
             var fbApp, fbAuth, fbDb;
             var firebaseReady = false;
             var appCheckReady = false;
-            try {
-                if (FIREBASE_CONFIG.apiKey !== 'INLOCUIESTE_API_KEY') {
-                    fbApp  = firebase.initializeApp(FIREBASE_CONFIG);
-                    fbAuth = firebase.auth();
-                    fbDb   = firebase.firestore();
-                    firebaseReady = true;
-                    // Persistenta autentificare pe browser (inclusiv inchidere tab)
-                    fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
-                    if (APP_CHECK_SITE_KEY && APP_CHECK_SITE_KEY.indexOf('INLOCUIESTE') !== 0 && firebase.appCheck) {
-                        firebase.appCheck().activate(new firebase.appCheck.ReCaptchaV3Provider(APP_CHECK_SITE_KEY), true);
-                        appCheckReady = true;
+            function initFirebaseSdk() {
+                if (firebaseReady) return true;
+                try {
+                    if (typeof firebase !== 'undefined' && FIREBASE_CONFIG.apiKey !== 'INLOCUIESTE_API_KEY') {
+                        fbApp  = firebase.initializeApp(FIREBASE_CONFIG);
+                        fbAuth = firebase.auth();
+                        fbDb   = firebase.firestore();
+                        firebaseReady = true;
+                        // Persistenta autentificare pe browser (inclusiv inchidere tab)
+                        fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+                        if (APP_CHECK_SITE_KEY && APP_CHECK_SITE_KEY.indexOf('INLOCUIESTE') !== 0 && firebase.appCheck) {
+                            firebase.appCheck().activate(new firebase.appCheck.ReCaptchaV3Provider(APP_CHECK_SITE_KEY), true);
+                            appCheckReady = true;
+                        }
                     }
-                }
-            } catch(e) { console.warn('Firebase init error:', e); }
+                } catch(e) { console.warn('Firebase init error:', e); }
+                return firebaseReady;
+            }
+            initFirebaseSdk();
 
             /**
              * Server PDF export refused for auth reasons (401/403: not signed in, anonymous export disabled,
@@ -602,6 +607,7 @@
                 },
 
                 // ─── FIREBASE AUTH ───────────────────────────────────
+                _firebaseAuthBound: false,
                 initFirebaseAuth: function() {
                     var self = this;
                     try { localStorage.removeItem('cvpro_pro'); } catch (_) {}
@@ -615,6 +621,8 @@
                         self.checkStripeReturn();
                         return;
                     }
+                    if (self._firebaseAuthBound) return;
+                    self._firebaseAuthBound = true;
                     // Listen for auth state changes (fires immediately with current user)
                     fbAuth.onAuthStateChanged(function(user) {
                         self.currentUser = user;
@@ -1900,4 +1908,16 @@
 
             window.App = App;
             App.init();
+            if (!firebaseReady) {
+                var onFirebaseScriptsReady = function () {
+                    if (initFirebaseSdk()) {
+                        App.initFirebaseAuth();
+                    }
+                };
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', onFirebaseScriptsReady, { once: true });
+                } else {
+                    window.addEventListener('load', onFirebaseScriptsReady, { once: true });
+                }
+            }
         })();
