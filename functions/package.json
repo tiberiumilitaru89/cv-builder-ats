@@ -5,7 +5,7 @@
     "gatekeeper": "node -c index.js security-core.js cv-styles.js && node -e \"require('./index.js')\""
   },
   "dependencies": {
-    "@sparticuz/chromium": "143.0.4",
+    "@sparticuz/chromium": "158.0.1",
     "cors": "2.8.6",
     "firebase-admin": "14.5.1",
     "firebase-functions": "7.4.0",
